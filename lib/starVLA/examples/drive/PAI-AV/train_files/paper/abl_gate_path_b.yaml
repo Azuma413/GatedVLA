@@ -1,0 +1,7 @@
+base_config: eye_main.yaml
+run_id: qdpi_paper_abl_gate_path_b
+# Ablation: no path C. The gate is trained by the inference path B (gated, target given, distilled to sg v_A) together
+# with the DiT. Tests training the gate without the target in the DiT.
+framework:
+  eye_gate:
+    gate_path: B

@@ -1,0 +1,5 @@
+base_config: eye_main.yaml
+run_id: qdpi_paper_abl_no_lpft
+# Ablation: no LP-FT warm-up (VLM trained at lr 1e-6 from step 0).
+trainer:
+  backbone_freeze_epochs: 0

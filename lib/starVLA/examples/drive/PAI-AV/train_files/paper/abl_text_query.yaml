@@ -1,0 +1,6 @@
+base_config: eye_main.yaml
+run_id: qdpi_paper_abl_text_query
+# Ablation: the gate query is the mean text-token hidden (EyePolicy) instead of [target point, ego state].
+framework:
+  eye_gate:
+    query: text

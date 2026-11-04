@@ -1,0 +1,8 @@
+base_config: eye_main.yaml
+run_id: qdpi_paper_abl_random_mask
+# Ablation: no learned selection. Path B (and inference) uses a budgeted mask of i.i.d. random scores, drawn anew per
+# forward (same keep-value distribution as the learned mask); no path C. Tests whether the gain comes from selecting
+# tokens or from the mask acting as a regulariser (attention dropout-like) on the DiT.
+framework:
+  eye_gate:
+    mode: random_scores

@@ -1,0 +1,8 @@
+base_config: eye_main.yaml
+run_id: qdpi_paper_eye_fw_stride4
+# Faster-WAM SparseMoT: 8 cross-attention blocks (DiT depth 0, 4, ..., 28) reading VLM layers 3, 7, ..., 31 (Qwen3.5's
+# softmax-attention layers); the other 24 DiT blocks self-attend.
+framework:
+  action_model:
+    diffusion_model_cfg:
+      cross_attention_stride: 4

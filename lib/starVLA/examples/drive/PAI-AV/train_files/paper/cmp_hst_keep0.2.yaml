@@ -1,0 +1,10 @@
+base_config: baseline_main.yaml
+run_id: qdpi_paper_cmp_hst_keep0.2
+# History-Conditioned Spatio-Temporal pruning (arXiv 2603.06480) before the LLM, 80% of the image tokens removed
+# (keep 0.2 of the current and of the history frame), in training and inference.
+framework:
+  drive:
+    token_pruning:
+      method: hst
+      keep_ratio: 0.2
+      alpha: 0.5

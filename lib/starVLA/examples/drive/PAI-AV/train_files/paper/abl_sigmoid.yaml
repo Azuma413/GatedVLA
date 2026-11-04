@@ -1,0 +1,8 @@
+base_config: eye_main.yaml
+run_id: qdpi_paper_abl_sigmoid
+# Ablation: EyePolicy's sigmoid mask m = σ(ℓ) with the budget loss (0.1, on path C) instead of the budgeted mask.
+framework:
+  eye_gate:
+    parameterization: sigmoid
+    init_keep: 0.2
+    budget_loss_weight: 0.1

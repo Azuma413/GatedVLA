@@ -1,0 +1,5 @@
+base_config: baseline_fw_stride4.yaml
+run_id: qdpi_paper_baseline_fw_fusion
+framework:
+  drive:
+    layer_fusion: interval

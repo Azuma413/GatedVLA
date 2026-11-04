@@ -111,7 +111,7 @@ def main():
         if distributed:
             dist.barrier()
 
-    cfg = OmegaConf.merge(OmegaConf.load(args.config), OmegaConf.from_dotlist(args.overrides))
+    cfg = OmegaConf.merge(load_config(args.config), OmegaConf.from_dotlist(args.overrides))
     tcfg, dcfg = cfg.trainer, cfg.datasets.vla_data
     seed = int(cfg.get("seed", 42))
     torch.manual_seed(seed + rank)
@@ -600,6 +600,16 @@ def main():
     step, epoch = load_resume_state() if tcfg.get("resume", True) else (0, 0)
 
     model.train()
+    if tcfg.get("eval_only", False):
+        # trainer.eval_only: one evaluation of the initial weights (trainer.pretrained_checkpoint), e.g. a trained
+        # policy with inference-time changes (token pruning), then exit without training or saving
+        evaluate(step)
+        if wandb is not None:
+            wandb.finish()
+        barrier()
+        if distributed:
+            dist.destroy_process_group()
+        return
     if tcfg.get("eval_at_start", True) and step == 0:
         evaluate(0)
 
@@ -718,6 +728,18 @@ def main():
     barrier()
     if distributed:
         dist.destroy_process_group()
+
+
+def load_config(path):
+    """YAML config; a top-level ``base_config`` (path relative to this file) is loaded first and overridden by the
+    rest of the file (recursively), so that a variant states only what it changes."""
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.load(path)
+    base = cfg.pop("base_config", None)
+    if base is None:
+        return cfg
+    return OmegaConf.merge(load_config(Path(path).parent / str(base)), cfg)
 
 
 def load_weights(model, path, log=print):

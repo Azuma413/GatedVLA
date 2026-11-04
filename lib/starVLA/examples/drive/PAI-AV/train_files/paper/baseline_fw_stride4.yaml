@@ -1,0 +1,6 @@
+base_config: baseline_main.yaml
+run_id: qdpi_paper_baseline_fw_stride4
+framework:
+  action_model:
+    diffusion_model_cfg:
+      cross_attention_stride: 4

@@ -141,6 +141,19 @@ class QwenDrivePIDefaultConfig:
             # losses, and in eval the DiT cross-attention statistics over the image tokens, the image-token feature
             # diversity and a black-frame (noimage) control.
             "diagnostics": False,
+            # Visual-token pruning between the vision encoder and the LLM (the sequence is shortened, so the VLM
+            # prefill gets cheaper; see modules/vlm/token_pruning.py): method none / hst / divprune / random,
+            # keep_ratio = share of the current frame's image tokens kept, history_keep_ratio = share of each history
+            # frame's (null: keep_ratio), alpha = HST's weight of the base importance against the history relevance.
+            # Applies in training and inference, so a trained policy can also be evaluated with it (training-free).
+            "token_pruning": {"method": "none", "keep_ratio": 1.0, "history_keep_ratio": None, "alpha": 0.5},
+            # How a cross-attention block of the DiT reads the VLM (Faster-WAM, arXiv 2608.04404): "none" = the deepest
+            # VLM layer of its interval; "interval" = softmax-weighted sum (learned weights per block, uniform at
+            # init) of every VLM layer of its interval (Interval KV-Fusion), each projected by the block's projector
+            # (the DiT's K / V projections are linear, so this is the weighted sum of the layers' K / V). The interval
+            # of the cross block at DiT depth i is VLM layers [i, i + stride - 1] (stride: see
+            # diffusion_model_cfg.cross_attention_stride).
+            "layer_fusion": "none",
         }
     )
 
@@ -149,7 +162,9 @@ class QwenDrivePIDefaultConfig:
         default_factory=lambda: {
             "enabled": False,
             # "learned": gate MLP. Controls with the same keep ratio `budget`:
-            # "uniform": m = budget for every token; "random": m ~ Bernoulli(budget) per token.
+            # "uniform": m = budget for every token; "random": m ~ Bernoulli(budget) per token;
+            # "random_scores": the budgeted mask of i.i.d. N(0, 1) scores, drawn anew per forward (same value
+            # distribution as a learned budgeted mask, no selection; with scheme three_path: paths A and B only).
             "mode": "learned",
             "hidden_dim": 256,
             "temperature": 1.0,
@@ -199,6 +214,23 @@ class QwenDrivePIDefaultConfig:
             "removal_warmup_steps": 2000,
             "speed_scale": 20.0,  # query "target_speed": [x / target_scale, y / target_scale, v0 / speed_scale]
             "position_slots": 2048,  # buffer size for μ_p (>= visual tokens per sample)
+            # three_path: which path trains the gate. "C": gated without the target, gate only (the design);
+            # "B": the inference path (gated, target given) trains gate and DiT together, no path C (ablation).
+            "gate_path": "C",
+            # DiT-side token removal: "topk" keeps per frame the ceil(removal_keep * N) tokens with the largest keep
+            # value (soft value kept, the others removed from the cross-attention: bias -inf) on the gated paths and
+            # in inference. removal_keep null: budget.
+            "dit_removal": "none",
+            "removal_keep": None,
+            # scheme "s2_input" (See Less, Specify More, arXiv 2606.02735): the gate reads the image-token embeddings
+            # before the LLM (+ query) and scales them, z' = (gate_floor + (1 - gate_floor) m) z; the LLM and DiT
+            # then run unmasked on z'. Loss L_full (ungated) + gated_loss_weight L_gated (flow matching, every
+            # module) + budget_loss_weight Σ_v (mean m_v - budget)^2, m = σ(ℓ / τ) with τ annealed linearly from
+            # temperature to temperature_final over temperature_anneal_steps training steps. Inference: gated.
+            "gate_floor": 0.1,
+            "gated_loss_weight": 1.0,
+            "temperature_final": None,
+            "temperature_anneal_steps": 0,
             # vlm_keep eval: also predict without removal, with a random mask of the same size and with the mask of
             # the left / right mirrored target (eval/full/*, eval/random/*, eval/mirror/*).
             "eval_controls": False,
@@ -248,6 +280,10 @@ class QwenDrivePIDefaultConfig:
                 # Odd layers self-attend over [state | future | action] tokens so that actions see the
                 # ego state; even layers cross-attend to the corresponding VLM layer.
                 "interleave_self_attention": True,
+                # Cross-attention at every stride-th DiT block (the others self-attend); null: 2 with interleaving,
+                # else 1. 4 = Faster-WAM's SparseMoT stride: with 32 VLM layers the cross blocks read layers 3, 7, ...,
+                # 31, Qwen3.5's softmax-attention layers.
+                "cross_attention_stride": None,
                 "norm_type": "ada_norm",
                 "positional_embeddings": None,
                 "attention_head_dim": 64,
@@ -480,17 +516,23 @@ class Qwen_Drive_PI(baseframework):
                 self.action_model.state_encoder, self.state_horizon, self.action_dit_hidden_dim
             )
 
-        # With interleaved self-attention the odd DiT blocks never read the VLM, so only the
-        # cross-attention blocks get a projector (avoids unused parameters under DDP).
+        # Only every stride-th DiT block cross-attends (2: interleaved with self-attention); the others never read
+        # the VLM, so only the cross-attention blocks get a projector (avoids unused parameters under DDP).
         self.interleave_self_attention = bool(diffusion_model_cfg.get("interleave_self_attention", False))
-        self.cross_layer_ids = [
-            i for i in range(self.num_action_dit_layers) if not (self.interleave_self_attention and i % 2 == 1)
-        ]
-        # VLM layer read by each cross-attention block: the deeper layer of each (cross, self) pair,
+        self.cross_stride = int(diffusion_model_cfg.get("cross_attention_stride", None)
+                                or (2 if self.interleave_self_attention else 1))
+        self.cross_layer_ids = [i for i in range(self.num_action_dit_layers) if i % self.cross_stride == 0]
+        # VLM layer read by each cross-attention block: the deepest layer of its interval [i, i + stride - 1],
         # so that the final VLM layer is used.
-        self.vlm_layer_ids = [
-            min(i + 1, num_vl_layers - 1) if self.interleave_self_attention else i for i in self.cross_layer_ids
-        ]
+        self.vlm_layer_ids = [min(i + self.cross_stride - 1, num_vl_layers - 1) for i in self.cross_layer_ids]
+        self.layer_fusion = str(self.config.framework.drive.get("layer_fusion", "none"))
+        if self.layer_fusion not in ("none", "interval"):
+            raise ValueError(f"drive.layer_fusion must be none / interval, got {self.layer_fusion}")
+        if self.layer_fusion == "interval":
+            if bool(self.config.framework.drive.get("standardize_vl_hidden", False)):
+                raise ValueError("drive.layer_fusion interval is not combined with standardize_vl_hidden")
+            # Interval KV-Fusion weights (logits) per cross block over the VLM layers of its interval
+            self.layer_fusion_logits = nn.Parameter(torch.zeros(len(self.cross_layer_ids), self.cross_stride))
         self.head_objective = str(self.config.framework.drive.get("head_objective", "flow"))
         if self.head_objective not in ("flow", "regress"):
             raise ValueError(f"drive.head_objective must be flow / regress, got {self.head_objective}")
@@ -524,8 +566,8 @@ class Qwen_Drive_PI(baseframework):
         gate_cfg = self.config.framework.eye_gate
         self.gate_enabled = bool(gate_cfg.get("enabled", False))
         self.gate_mode = str(gate_cfg.get("mode", "learned"))
-        if self.gate_mode not in ("learned", "uniform", "random"):
-            raise ValueError(f"eye_gate.mode must be learned / uniform / random, got {self.gate_mode}")
+        if self.gate_mode not in ("learned", "uniform", "random", "random_scores"):
+            raise ValueError(f"eye_gate.mode must be learned / uniform / random / random_scores, got {self.gate_mode}")
         self.num_views = int(self.config.framework.drive.get("num_views", 2))
         if self.gate_enabled and self.gate_mode == "learned":
             self.eye_gate = ViewGate(
@@ -547,11 +589,33 @@ class Qwen_Drive_PI(baseframework):
         self.image_factor = int(drive_cfg.get("image_factor", 32))
         self.action_clip = drive_cfg.get("action_clip", None)
         self.vlm_keep = self.gate_enabled and str(gate_cfg.get("scheme", "standard")) == "vlm_keep"
+        self.s2_input = self.gate_enabled and str(gate_cfg.get("scheme", "standard")) == "s2_input"
         if self.vlm_keep:
             from starVLA.model.modules.vlm.visual_keep import attach
 
             attach(self.qwen_vl_interface.model)
-            self.register_buffer("keep_step", torch.zeros((), dtype=torch.long))  # training forwards (tau ramp)
+        if self.vlm_keep or self.s2_input:
+            # training forwards (vlm_keep: removal-threshold ramp; s2_input: temperature annealing)
+            self.register_buffer("keep_step", torch.zeros((), dtype=torch.long))
+        if self.s2_input and self.gate_mode != "learned":
+            raise ValueError("eye_gate.scheme s2_input needs eye_gate.mode learned")
+        self.dit_removal = str(gate_cfg.get("dit_removal", "none")) if self.gate_enabled else "none"
+        if self.dit_removal not in ("none", "topk"):
+            raise ValueError(f"eye_gate.dit_removal must be none / topk, got {self.dit_removal}")
+        if str(gate_cfg.get("gate_path", "C")) not in ("C", "B"):
+            raise ValueError(f"eye_gate.gate_path must be C / B, got {gate_cfg.gate_path}")
+        prune_cfg = drive_cfg.get("token_pruning", None) or {}
+        self.prune_method = str(prune_cfg.get("method", "none"))
+        from starVLA.model.modules.vlm.token_pruning import METHODS as PRUNE_METHODS
+
+        if self.prune_method not in PRUNE_METHODS:
+            raise ValueError(f"drive.token_pruning.method must be one of {PRUNE_METHODS}, got {self.prune_method}")
+        self.prune_keep = float(prune_cfg.get("keep_ratio", 1.0))
+        hist = prune_cfg.get("history_keep_ratio", None)
+        self.prune_history_keep = self.prune_keep if hist is None else float(hist)
+        self.prune_alpha = float(prune_cfg.get("alpha", 0.5))
+        if self.prune_method != "none" and (self.gate_enabled or self.anchor_enabled):
+            raise NotImplementedError("drive.token_pruning is applied to the ungated policy (no eye gate / anchors)")
         self.text_first = bool(drive_cfg.get("text_first", False))
         self.target_flag = bool(drive_cfg.get("target_flag", False))
         self.target_dropout = float(drive_cfg.get("target_dropout", 0.0))
@@ -762,6 +826,12 @@ class Qwen_Drive_PI(baseframework):
         proj_dtype = next(self.project_layers.parameters(), torch.empty(0, dtype=self._head_dtype())).dtype
         projected = {}
         for k, (i, j, proj) in enumerate(zip(self.cross_layer_ids, self.vlm_layer_ids, self.project_layers)):
+            if self.layer_fusion == "interval":  # Interval KV-Fusion: weighted sum of the interval's projected layers
+                layers = list(range(j - self.cross_stride + 1, j + 1))
+                w = self.layer_fusion_logits[k].float().softmax(0)
+                projected[i] = sum(w[n] * proj(hidden_states[l].to(proj_dtype)).float() for n, l in enumerate(layers))
+                projected[i] = projected[i].to(proj_dtype)
+                continue
             h = hidden_states[j]
             if self.vl_std is not None:
                 if visual is None or valid is None:
@@ -777,9 +847,9 @@ class Qwen_Drive_PI(baseframework):
             vl_embs_list.append(projected[i] if i in projected else vl_embs_list[-1])
         return vl_embs_list
 
-    def _vlm_keep_prepare(self, batch_images: List, instructions: List[str], examples: List[dict]) -> dict:
-        """scheme vlm_keep: one vision-encoder pass, the gate on the pre-LLM image embeddings, and a function that runs
-        the language model with given per-token keep weights."""
+    def _embed_inputs(self, batch_images: List, instructions: List[str]) -> dict:
+        """The LLM's input without running it: token embeddings with the image tokens' vision-encoder (+ merger)
+        output scattered in, M-RoPE position ids (3, B, L), attention mask, frame index per token (-1: text)."""
         qi = self.qwen_vl_interface.build_qwenvl_inputs(images=batch_images, instructions=instructions)
         vm = self.qwen_vl_interface.model.model
         input_ids = qi["input_ids"]
@@ -794,7 +864,50 @@ class Qwen_Drive_PI(baseframework):
             input_ids=input_ids, inputs_embeds=emb, image_grid_thw=qi["image_grid_thw"], attention_mask=attn,
             mm_token_type_ids=qi.get("mm_token_type_ids"),
         )
-        view_ids = self._visual_view_ids(qi)
+        return {"qi": qi, "emb": emb, "position_ids": position_ids, "attn": attn, "view_ids": self._visual_view_ids(qi)}
+
+    def _language_hidden(self, emb, position_ids, attn, **kwargs):
+        """All hidden states of the language model run on given input embeddings."""
+        return self.qwen_vl_interface.model.model.language_model(
+            inputs_embeds=emb, position_ids=position_ids, attention_mask=attn, use_cache=False,
+            output_hidden_states=True, return_dict=True, **kwargs,
+        ).hidden_states
+
+    def _encode_pruned(self, batch_images: List, instructions: List[str]) -> tuple:
+        """drive.token_pruning: _encode_vl_hidden_states with image tokens removed before the LLM. The kept tokens keep
+        their M-RoPE positions. gate_inputs additionally carries the unpruned layout ("full_view_ids", "kept") so
+        that the selection can be drawn on the token grid."""
+        from starVLA.model.modules.vlm.token_pruning import gather_tokens, left_pack, select_visual
+
+        e = self._embed_inputs(batch_images, instructions)
+        view_ids, attn = e["view_ids"], e["attn"].bool()
+        visual = view_ids >= 0
+        keep = attn.clone()
+        for b in range(keep.shape[0]):
+            sel = select_visual(e["emb"][b][visual[b]], view_ids[b][visual[b]], self.prune_method, self.prune_keep,
+                                self.prune_history_keep, self.prune_alpha)
+            keep[b, visual[b]] = sel & attn[b, visual[b]]
+        index, valid = left_pack(keep)
+        emb = gather_tokens(e["emb"], index) * valid[..., None].to(e["emb"].dtype)
+        position_ids = gather_tokens(e["position_ids"], index, seq_dim=2)
+        view_p = torch.where(valid, torch.gather(view_ids, 1, index), torch.full_like(index, -1))
+        hidden = self._language_hidden(emb, position_ids, valid.long())
+        vis_p = view_p >= 0
+        vl_embs_list = self._project_hidden(hidden, vis_p, valid)
+        gate_inputs = {
+            "final_hidden": hidden[-1], "view_ids": view_p, "image_grid_thw": e["qi"]["image_grid_thw"],
+            "text_mask": (~vis_p) & valid, "full_view_ids": view_ids, "kept": keep,
+        }
+        if self.dit_visual_only:
+            valid = valid & vis_p
+        return vl_embs_list, valid, gate_inputs
+
+    def _vlm_keep_prepare(self, batch_images: List, instructions: List[str], examples: List[dict]) -> dict:
+        """scheme vlm_keep: one vision-encoder pass, the gate on the pre-LLM image embeddings, and a function that runs
+        the language model with given per-token keep weights."""
+        e = self._embed_inputs(batch_images, instructions)
+        qi, emb, position_ids, attn, view_ids = e["qi"], e["emb"], e["position_ids"], e["attn"], e["view_ids"]
+        vm = self.qwen_vl_interface.model.model
         visual = view_ids >= 0
         gate_inputs = {
             "final_hidden": emb,  # the gate reads the image-token embeddings before the language model
@@ -829,13 +942,18 @@ class Qwen_Drive_PI(baseframework):
         The returned list has one entry per DiT block; entries for self-attention blocks are placeholders
         (the DiT ignores them) that alias the preceding cross-attention entry.
         """
+        # Without gradient while the trainer keeps the backbone frozen (LP-FT, trainer.backbone_freeze_epochs).
+        frozen = self.training and bool(getattr(self, "backbone_frozen", False))
+        if self.prune_method != "none":
+            if self.text_first:
+                raise NotImplementedError("drive.token_pruning is not combined with text_first")
+            with torch.no_grad() if frozen else nullcontext():
+                return self._encode_pruned(batch_images, instructions)
         qwen_inputs = self.qwen_vl_interface.build_qwenvl_inputs(
             images=batch_images, instructions=instructions, text_first=self.text_first
         )
         attention_mask = qwen_inputs.get("attention_mask", None)
-        # Call the inner Qwen3.5 model (no LM head): only hidden states are needed. Without gradient while the trainer
-        # keeps the backbone frozen (LP-FT, trainer.backbone_freeze_epochs).
-        frozen = self.training and bool(getattr(self, "backbone_frozen", False))
+        # Call the inner Qwen3.5 model (no LM head): only hidden states are needed.
         with torch.no_grad() if frozen else nullcontext():
             qwenvl_outputs = self.qwen_vl_interface.model.model(
                 **qwen_inputs,
@@ -887,11 +1005,12 @@ class Qwen_Drive_PI(baseframework):
         view = torch.searchsorted(bounds, order.clamp(min=0), right=True)
         return torch.where(is_visual, view, torch.full_like(view, -1))
 
-    def _gate_keep(self, gate_inputs: dict, attention_mask: torch.Tensor, return_logits: bool = False):
+    def _gate_keep(self, gate_inputs: dict, attention_mask: torch.Tensor, return_logits: bool = False,
+                   temperature: Optional[float] = None):
         """Keep values m (B, L) in [0, 1] for visual tokens, 1 elsewhere.
 
         With ``return_logits`` (learned mode) also returns the pre-sigmoid gate logits ℓ of the visual tokens
-        (concatenated over the batch)."""
+        (concatenated over the batch). ``temperature`` overrides eye_gate.temperature (sigmoid parameterisation)."""
         view_ids = gate_inputs["view_ids"]
         keep = torch.ones(view_ids.shape, dtype=torch.float32, device=view_ids.device)
         visual = view_ids >= 0
@@ -902,11 +1021,21 @@ class Qwen_Drive_PI(baseframework):
         if self.gate_mode == "random":
             keep = torch.where(visual, torch.bernoulli(torch.full_like(keep, budget)), keep)
             return (keep, None) if return_logits else keep
+        if self.gate_mode == "random_scores":
+            contrast = float(self.config.framework.eye_gate.get("contrast", 2.0))
+            for b in range(keep.shape[0]):
+                frames = view_ids[b][visual[b]]
+                m = torch.empty(frames.shape, dtype=keep.dtype, device=keep.device)
+                for v in frames.unique():
+                    sel = frames == v
+                    m[sel] = budgeted_keep(torch.randn(int(sel.sum()), device=keep.device), budget, contrast)
+                keep[b, visual[b]] = m
+            return (keep, None) if return_logits else keep
 
         hidden = gate_inputs["final_hidden"]
         text = gate_inputs["text_mask"] if "text_mask" in gate_inputs else (~visual) & attention_mask
         gate_cfg = self.config.framework.eye_gate
-        tau = float(gate_cfg.get("temperature", 1.0))
+        tau = float(gate_cfg.get("temperature", 1.0)) if temperature is None else float(temperature)
         budgeted = str(gate_cfg.get("parameterization", "sigmoid")) == "budgeted"
         rows, logits = [], []
         vis_hidden = [hidden[b][visual[b]] for b in range(hidden.shape[0])]
@@ -940,6 +1069,25 @@ class Qwen_Drive_PI(baseframework):
             bias = torch.log(keep.clamp(min=0.0))  # log 0 = -inf for fully dropped tokens (random mode)
         bias = bias.masked_fill(~attention_mask, float("-inf"))
         return bias.to(dtype)
+
+    def _topk_keep(self, keep: torch.Tensor, view_ids: torch.Tensor, soft: bool = True) -> torch.Tensor:
+        """eye_gate.dit_removal topk: per frame the ceil(removal_keep * N) visual tokens with the largest m keep m (soft)
+        or 1 (``soft=False``); the others get 0 (removed from the DiT's cross-attention). Non-visual tokens: 1."""
+        gate_cfg = self.config.framework.eye_gate
+        frac = gate_cfg.get("removal_keep", None)
+        frac = float(gate_cfg.budget) if frac is None else float(frac)
+        out = torch.ones_like(keep)
+        visual = view_ids >= 0
+        for b in range(keep.shape[0]):
+            for v in view_ids[b][visual[b]].unique():
+                idx = (view_ids[b] == v).nonzero().squeeze(1)
+                k = min(len(idx), max(1, math.ceil(frac * len(idx))))
+                top = keep[b, idx].detach().topk(k).indices
+                kept = torch.zeros(len(idx), dtype=torch.bool, device=keep.device)
+                kept[top] = True
+                out[b, idx] = torch.where(kept, keep[b, idx] if soft else torch.ones_like(keep[b, idx]),
+                                          torch.zeros_like(keep[b, idx]))
+        return out
 
     def _keep_stats(self, keep: torch.Tensor, view_ids: torch.Tensor) -> torch.Tensor:
         """(B, V) mean keep per frame."""
@@ -998,6 +1146,8 @@ class Qwen_Drive_PI(baseframework):
         batch_images, instructions, state = self._prepare_inputs(examples)
         if self.vlm_keep:
             return self._vlm_keep_losses(examples, batch_images, instructions, state)
+        if self.s2_input:
+            return self._s2_input_losses(examples, batch_images, instructions, state)
         vl_embs_list, attention_mask, gate_inputs = self._encode_vl_hidden_states(batch_images, instructions)
 
         device, dtype = vl_embs_list[-1].device, self._head_dtype()
@@ -1034,33 +1184,7 @@ class Qwen_Drive_PI(baseframework):
         flow_target = flow_target.repeat(repeat, 1, 1)
         query_bias = query_bias.repeat(repeat, 1, 1) if query_bias is not None else None
         vl_embs_list = [h.repeat(repeat, 1, 1) for h in vl_embs_list]
-        state_t = None
-        if state is not None:
-            state_t = torch.as_tensor(state, device=device, dtype=dtype).repeat(repeat, 1, 1)
-        states = None
-        if self.target_flag and state_t is not None:
-            n = len(examples)
-            present = torch.ones(n, device=device)
-            if self.target_dropout > 0:
-                present = (torch.rand(n, device=device) >= self.target_dropout).float()
-            if bool(self.config.framework.drive.get("drop_fallback_target", False)):
-                dist = float(self.config.datasets.vla_data.get("target_distance", 25.0))
-                xy = np.asarray([ex["meta"]["target_xy"] for ex in examples], dtype=np.float32)
-                real = torch.as_tensor(np.linalg.norm(xy, axis=1) >= 0.99 * dist, device=device).float()
-                out["target_fallback_frac"] = 1 - real.mean().detach()
-                present = present * real
-            hist = None
-            if self.history_flag and self.history_dropout > 0:
-                hist = (torch.rand(n, device=device) >= self.history_dropout).float().repeat(repeat)
-            present = present.repeat(repeat)
-            # every path sees the same history status; only the target differs (A: dropped / B: given / C: none)
-            states = {"dropped": self._flag_state(state_t, present, hist), "present": present,
-                      "full": self._flag_state(state_t, torch.ones_like(present), hist),
-                      "none": self._flag_state(state_t, torch.zeros_like(present), hist)}
-            state_t = states["dropped"]
-            out["target_present_frac"] = present.mean().detach()
-            if hist is not None:
-                out["history_present_frac"] = hist.mean().detach()
+        state_t, states = self._training_states(examples, state, repeat, out, device, dtype)
 
         if not self.gate_enabled:
             if self.head_objective == "regress":  # x = 0 at t = 0: the velocity target is the action itself
@@ -1095,7 +1219,7 @@ class Qwen_Drive_PI(baseframework):
 
         # Gated and ungated paths share the VLM forward and the flow-matching sample (noise, t).
         gate_cfg = self.config.framework.eye_gate
-        if self.gate_mode == "learned" and str(gate_cfg.get("scheme", "standard")) == "three_path":
+        if self.gate_mode in ("learned", "random_scores") and str(gate_cfg.get("scheme", "standard")) == "three_path":
             if states is None:
                 raise ValueError("eye_gate.scheme three_path needs drive.target_flag and a target point in the state")
             return self._three_path_losses(out, total, gate_inputs, attention_mask, vl_embs_list, flow_target, states,
@@ -1176,6 +1300,147 @@ class Qwen_Drive_PI(baseframework):
         out["action_loss"] = total
         return out
 
+    def _s2_tau(self) -> float:
+        """scheme s2_input: gate temperature, linear from temperature to temperature_final over
+        temperature_anneal_steps training steps (inference: the value at the current step)."""
+        gate_cfg = self.config.framework.eye_gate
+        t0 = float(gate_cfg.get("temperature", 1.0))
+        t1 = gate_cfg.get("temperature_final", None)
+        steps = int(gate_cfg.get("temperature_anneal_steps", 0) or 0)
+        if t1 is None or steps <= 0:
+            return t0
+        return t0 + (float(t1) - t0) * min(1.0, float(self.keep_step) / steps)
+
+    def _s2_input_prepare(self, examples, batch_images, instructions) -> dict:
+        """scheme s2_input: one vision-encoder pass, the gate on the pre-LLM image embeddings (detached) and
+        the gated embeddings z' = (floor + (1 - floor) m) z."""
+        frozen = self.training and bool(getattr(self, "backbone_frozen", False))
+        with torch.no_grad() if frozen else nullcontext():
+            e = self._embed_inputs(batch_images, instructions)
+        view_ids, attn = e["view_ids"], e["attn"].bool()
+        visual = view_ids >= 0
+        gi = {"final_hidden": e["emb"].detach(), "view_ids": view_ids, "image_grid_thw": e["qi"]["image_grid_thw"],
+              "text_mask": (~visual) & attn}
+        target = self._gate_target(examples, attn.device)
+        if target is not None:
+            gi["target"] = target
+        keep, logits = self._gate_keep(gi, attn, return_logits=True, temperature=self._s2_tau())
+        floor = float(self.config.framework.eye_gate.get("gate_floor", 0.1))
+        scale = torch.where(visual, floor + (1 - floor) * keep, torch.ones_like(keep))
+        dit_mask = attn & visual if self.dit_visual_only else attn
+
+        def run(scale_or_none, grad=True):
+            emb = e["emb"] if scale_or_none is None else e["emb"] * scale_or_none[..., None].to(e["emb"].dtype)
+            with torch.no_grad() if (frozen and not grad) else nullcontext():
+                return self._project_hidden(self._language_hidden(emb, e["position_ids"], e["attn"]), visual, attn)
+
+        return {"run": run, "gate_inputs": gi, "keep": keep, "logits": logits, "scale": scale, "dit_mask": dit_mask}
+
+    def _s2_input_losses(self, examples, batch_images, instructions, state) -> dict:
+        """eye_gate.scheme = s2_input (See Less, arXiv 2606.02735; see QwenDrivePIDefaultConfig.eye_gate)."""
+        if self.anchor_enabled:
+            raise NotImplementedError("eye_gate.scheme s2_input is not combined with anchors")
+        gate_cfg = self.config.framework.eye_gate
+        prep = self._s2_input_prepare(examples, batch_images, instructions)
+        keep, gi, mask = prep["keep"], prep["gate_inputs"], prep["dit_mask"]
+        device, dtype = keep.device, self._head_dtype()
+        # ungated: no gradient while the VLM is frozen; gated: always (the gate sits before the LLM)
+        embs = {"full": prep["run"](None, grad=False), "gated": prep["run"](prep["scale"])}
+        if self.training:
+            self.keep_step += 1
+        out = {}
+        repeat = self.config.trainer.get("repeated_diffusion_steps", None) if self.config.get("trainer") else None
+        repeat = int(repeat or self.config.framework.action_model.get("repeated_diffusion_steps", 1))
+        actions = torch.as_tensor(np.array([ex["action"] for ex in examples]), device=device, dtype=dtype)
+        flow_target = actions[:, -self.action_horizon :, :].repeat(repeat, 1, 1)
+        state_t, _ = self._training_states(examples, state, repeat, out, device, dtype)
+        noise = torch.randn(flow_target.shape, device=device, dtype=dtype)
+        t = self.action_model.sample_time(flow_target.shape[0], device=device, dtype=dtype)
+        bias = self._cross_attention_bias(mask, None, dtype).repeat(repeat, 1)
+
+        def flow(name):
+            vl = [h.to(dtype).repeat(repeat, 1, 1) for h in embs[name]]
+            return self.action_model(vl, flow_target, state_t, encoder_attention_mask=bias, noise=noise, t=t)
+
+        loss_full, loss_gated = flow("full"), flow("gated")
+        keep_mean = self._keep_stats(keep, gi["view_ids"])
+        loss_budget = ((keep_mean - float(gate_cfg.budget)) ** 2).sum(1).mean()
+        out["action_loss"] = (float(gate_cfg.get("full_loss_weight", 1.0)) * loss_full
+                              + float(gate_cfg.get("gated_loss_weight", 1.0)) * loss_gated
+                              + float(gate_cfg.budget_loss_weight) * loss_budget)
+        out.update(loss_full=loss_full.detach(), loss_gated=loss_gated.detach(), loss_budget=loss_budget.detach(),
+                   gate_tau=torch.tensor(self._s2_tau()), gate_score_std=prep["logits"].detach().std())
+        for v in range(self.num_views):
+            out[f"keep_view{v}"] = keep_mean[:, v].mean().detach()
+        return out
+
+    def _s2_input_predict(self, examples, batch_images, instructions, state) -> dict:
+        """scheme s2_input inference: the gated embeddings. Controls: full (ungated), random (m shuffled per frame)."""
+        prep = self._s2_input_prepare(examples, batch_images, instructions)
+        keep, gi, mask = prep["keep"], prep["gate_inputs"], prep["dit_mask"]
+        dtype = self._head_dtype()
+        state_t = torch.as_tensor(state, device=keep.device, dtype=dtype) if state is not None else None
+        if self.target_flag and state_t is not None:
+            state_t = self._flag_state(state_t, torch.ones(state_t.shape[0], device=keep.device))
+        bias = self._cross_attention_bias(mask, None, dtype)
+        controls = bool(self.config.framework.eye_gate.get("eval_controls", False))
+        # one noise draw shared with the controls (paired comparisons); none without controls (the sampler draws it)
+        noise = torch.randn((keep.shape[0], self.action_horizon, self.action_model.action_dim),
+                            device=keep.device, dtype=dtype) if controls else None
+
+        def predict(scale):
+            pred = self.action_model.predict_action([h.to(dtype) for h in prep["run"](scale)], state_t,
+                                                    encoder_attention_mask=bias, noise=noise)
+            if self.action_clip is not None:
+                pred = pred.clamp(-float(self.action_clip), float(self.action_clip))
+            return pred.float().cpu().numpy()
+
+        out = {"keep_maps": self._keep_maps(keep, gi), "normalized_actions": predict(prep["scale"])}
+        out["score_maps"] = self._keep_maps(self._frame_standardized(prep["logits"], gi), gi)
+        if controls:
+            floor = float(self.config.framework.eye_gate.get("gate_floor", 0.1))
+            rand = self._shuffled_keep(keep, gi["view_ids"], torch.Generator(device="cpu").manual_seed(0))
+            visual = gi["view_ids"] >= 0
+            out["control_actions"] = {
+                "full": predict(None),
+                "random": predict(torch.where(visual, floor + (1 - floor) * rand, torch.ones_like(rand))),
+            }
+        return out
+
+    def _training_states(self, examples: List[dict], state, repeat: int, out: dict, device, dtype):
+        """DiT state of a training batch repeated ``repeat`` times -> (state_t, states). With drive.target_flag:
+        state_t has the target dropped with p = target_dropout (and fallback targets, drop_fallback_target) and the
+        history dropped with p = history_dropout; states = {"dropped": state_t, "present": (N,) target given,
+        "full" / "none": the same with the target given to / withheld from every sample}. Else states = None."""
+        state_t = None
+        if state is not None:
+            state_t = torch.as_tensor(state, device=device, dtype=dtype).repeat(repeat, 1, 1)
+        states = None
+        if self.target_flag and state_t is not None:
+            n = len(examples)
+            present = torch.ones(n, device=device)
+            if self.target_dropout > 0:
+                present = (torch.rand(n, device=device) >= self.target_dropout).float()
+            if bool(self.config.framework.drive.get("drop_fallback_target", False)):
+                dist = float(self.config.datasets.vla_data.get("target_distance", 25.0))
+                xy = np.asarray([ex["meta"]["target_xy"] for ex in examples], dtype=np.float32)
+                real = torch.as_tensor(np.linalg.norm(xy, axis=1) >= 0.99 * dist, device=device).float()
+                out["target_fallback_frac"] = 1 - real.mean().detach()
+                present = present * real
+            hist = None
+            if self.history_flag and self.history_dropout > 0:
+                hist = (torch.rand(n, device=device) >= self.history_dropout).float().repeat(repeat)
+            present = present.repeat(repeat)
+            # every path sees the same history status; only the target differs (A: dropped / B: given / C: none)
+            states = {"dropped": self._flag_state(state_t, present, hist), "present": present,
+                      "full": self._flag_state(state_t, torch.ones_like(present), hist),
+                      "none": self._flag_state(state_t, torch.zeros_like(present), hist)}
+            state_t = states["dropped"]
+            out["target_present_frac"] = present.mean().detach()
+            if hist is not None:
+                out["history_present_frac"] = hist.mean().detach()
+        return state_t, states
+
     def _vlm_keep_losses(self, examples, batch_images, instructions, state) -> dict:
         """eye_gate.scheme = vlm_keep (see QwenDrivePIDefaultConfig.eye_gate)."""
         if self.anchor_enabled:
@@ -1244,9 +1509,18 @@ class Qwen_Drive_PI(baseframework):
         A  ungated, target dropped with p = drive.target_dropout   -> flow matching      -> VLM + DiT
         B  gated (m fixed), target given                           -> |v_B - sg v_A|^2   -> DiT
         C  gated (m), no target (the gate still sees it)           -> |v_C - sg v_A|^2   -> gate only
-        B / C are distilled on the samples whose A path had the target. Inference uses B."""
+        B / C are distilled on the samples whose A path had the target. Inference uses B.
+        Ablations: eye_gate.gate_path B (no path C: B trains gate and DiT); eye_gate.mode random_scores (random
+        budgeted mask, A and B only); eye_gate.dit_removal topk (B / C see only the top-k tokens of m)."""
+        gate_cfg = self.config.framework.eye_gate
+        learned = self.gate_mode == "learned"
+        gate_on_b = learned and str(gate_cfg.get("gate_path", "C")) == "B"
         gate_in = dict(gate_inputs, final_hidden=gate_inputs["final_hidden"].detach())
         keep, gate_logits = self._gate_keep(gate_in, attention_mask, return_logits=True)
+        view_ids = gate_inputs["view_ids"]
+        keep_soft = keep  # before removal: budget and keep statistics
+        if self.dit_removal == "topk":
+            keep = self._topk_keep(keep, view_ids)
         noise = torch.randn(flow_target.shape, device=device, dtype=dtype)
         t = self.action_model.sample_time(flow_target.shape[0], device=device, dtype=dtype)
 
@@ -1263,25 +1537,35 @@ class Qwen_Drive_PI(baseframework):
             return (per * w).sum() / w.sum().clamp(min=1.0)
 
         detached = [h.detach() for h in vl_embs_list]
-        _, v_b = run(keep.detach(), detached, states["full"])
-        _, v_c = run(keep, detached, states["none"])
-        loss_b, loss_c = distill(v_b), distill(v_c)
-        gate_loss = loss_c
-        gate_cfg = self.config.framework.eye_gate
-        if str(gate_cfg.get("parameterization", "sigmoid")) != "budgeted" and float(gate_cfg.budget_loss_weight) > 0:
+        _, v_b = run(keep if gate_on_b else keep.detach(), detached, states["full"])
+        loss_b = distill(v_b)
+        out.update(loss_a=loss_a.detach(), loss_b=loss_b.detach())
+        shuffled = self._shuffled_keep(keep.detach(), view_ids)
+        budget_term = 0.0
+        if learned and str(gate_cfg.get("parameterization", "sigmoid")) != "budgeted" and float(gate_cfg.budget_loss_weight) > 0:
             # sigmoid mask: its mean per frame is pulled to the budget by the penalty (the budgeted one is exact)
-            loss_budget = ((self._keep_stats(keep, gate_inputs["view_ids"]) - float(gate_cfg.budget)) ** 2).sum(1).mean()
-            gate_loss = gate_loss + float(gate_cfg.budget_loss_weight) * loss_budget
+            loss_budget = ((self._keep_stats(keep_soft, view_ids) - float(gate_cfg.budget)) ** 2).sum(1).mean()
+            budget_term = float(gate_cfg.budget_loss_weight) * loss_budget
             out["loss_budget"] = loss_budget.detach()
-        out["gate_loss"] = gate_loss  # gate only (the trainer drops its DiT gradients)
+        if learned and not gate_on_b:
+            _, v_c = run(keep, detached, states["none"])
+            loss_c = distill(v_c)
+            out["gate_loss"] = loss_c + budget_term  # gate only (the trainer drops its DiT gradients)
+            out["loss_c"] = loss_c.detach()
+        elif gate_on_b:
+            total = total + budget_term
         with torch.no_grad():  # same loss with the keep values at random places: > loss_c when the placement matters
-            _, v_r = run(self._shuffled_keep(keep.detach(), gate_inputs["view_ids"]), detached, states["none"])
+            if not (learned and not gate_on_b):
+                out["loss_c"] = distill(run(keep.detach(), detached, states["none"])[1])  # comparable across runs
+            _, v_r = run(shuffled, detached, states["none"])
             out["loss_c_random"] = distill(v_r)
             _, v_n = run(None, detached, states["none"])  # ungated, no target: what C starts from
             out["loss_c_nomask"] = distill(v_n)
-        out.update(loss_a=loss_a.detach(), loss_b=loss_b.detach(), loss_c=loss_c.detach(),
-                   gate_score_std=gate_logits.detach().std())
-        keep_mean = self._keep_stats(keep, gate_inputs["view_ids"])
+            if gate_on_b:
+                out["loss_b_random"] = distill(run(shuffled, detached, states["full"])[1])
+        if gate_logits is not None:
+            out["gate_score_std"] = gate_logits.detach().std()
+        keep_mean = self._keep_stats(keep_soft, view_ids)
         for v in range(self.num_views):
             out[f"keep_view{v}"] = keep_mean[:, v].mean().detach()
         out["action_loss"] = total + loss_a + loss_b
@@ -1345,6 +1629,8 @@ class Qwen_Drive_PI(baseframework):
         batch_images, instructions, state = self._prepare_inputs(examples)
         if self.vlm_keep:
             return self._vlm_keep_predict(examples, batch_images, instructions, state)
+        if self.s2_input:
+            return self._s2_input_predict(examples, batch_images, instructions, state)
         vl_embs_list, attention_mask, gate_inputs = self._encode_vl_hidden_states(batch_images, instructions)
 
         device, dtype = vl_embs_list[-1].device, self._head_dtype()
@@ -1368,8 +1654,13 @@ class Qwen_Drive_PI(baseframework):
                 diag_div.update(self._token_diversity(vl_embs_list[i].float(), img_cur, f"block{i}"))
         encoder_mask = attention_mask
         probe = None
+        if "kept" in gate_inputs:  # token pruning: the selection on the full token grid (1 kept, 0 pruned)
+            out["keep_maps"] = self._keep_maps(gate_inputs["kept"].float(), {"view_ids": gate_inputs["full_view_ids"],
+                                                                          "image_grid_thw": gate_inputs["image_grid_thw"]})
         if self.gate_enabled:
             keep, logits = self._gate_keep(gate_inputs, attention_mask, return_logits=True)
+            if self.dit_removal == "topk":
+                keep = self._topk_keep(keep, gate_inputs["view_ids"])
             encoder_mask = self._cross_attention_bias(attention_mask, keep, dtype)
             out["keep_maps"] = self._keep_maps(keep, gate_inputs)
             if logits is not None:
@@ -1377,7 +1668,7 @@ class Qwen_Drive_PI(baseframework):
             probe = CrossAttentionProbe(self.action_model.model, self.cross_layer_ids)
             probe.__enter__()
         # eval controls of the soft mask (see _soft_mask_controls), paired with the main prediction by its noise
-        controls = (self.gate_enabled and self.gate_mode == "learned" and not self.anchor_enabled
+        controls = (self.gate_enabled and self.gate_mode in ("learned", "random_scores") and not self.anchor_enabled
                     and bool(self.config.framework.eye_gate.get("eval_controls", False)))
         noise = torch.randn((len(examples), self.action_horizon, self.action_model.action_dim),
                             device=device, dtype=dtype) if controls else None
@@ -1519,7 +1810,10 @@ class Qwen_Drive_PI(baseframework):
         rand = self._shuffled_keep(keep, gate_inputs["view_ids"], torch.Generator(device="cpu").manual_seed(0))
         blind = torch.where(gate_inputs["view_ids"] >= 0, torch.zeros_like(keep), torch.ones_like(keep))
         masks = [("full", None), ("random", rand), ("blind", blind)]
-        if "target" in gate_inputs:
+        if self.dit_removal == "none":  # DiT-side removal without retraining: top-k of m kept (soft m / unmasked)
+            masks += [("topk_soft", self._topk_keep(keep, gate_inputs["view_ids"])),
+                      ("topk_hard", self._topk_keep(keep, gate_inputs["view_ids"], soft=False))]
+        if "target" in gate_inputs and self.gate_mode == "learned":
             flip = torch.ones(gate_inputs["target"].shape[1], device=keep.device)
             flip[1] = -1.0
             masks.append(("mirror", self._gate_keep(dict(gate_inputs, target=gate_inputs["target"] * flip), attention_mask)))

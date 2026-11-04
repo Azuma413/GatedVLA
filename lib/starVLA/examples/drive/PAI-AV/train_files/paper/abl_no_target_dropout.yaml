@@ -1,0 +1,6 @@
+base_config: eye_main.yaml
+run_id: qdpi_paper_abl_no_target_dropout
+# Ablation: path A always has the target (except dropped fallback targets).
+framework:
+  drive:
+    target_dropout: 0.0

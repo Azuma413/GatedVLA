@@ -41,6 +41,11 @@
 #   MODE=anchor_s2       AnchorVLA stage 2 (+ residual flow); PRETRAINED=<stage-1 checkpoint dir>
 #   MODE=anchor_eye_s2   AnchorVLA stage 2 + eye gate;      PRETRAINED=<stage-1 checkpoint dir>
 #   e.g. qsub -q capacity -l walltime=24:00:00 -v MODE=eye,PRETRAINED=<dir>,NUM_EPOCHS=3,RUN_ID=<id> <this file>
+# Paper runs: one config per run in examples/drive/PAI-AV/train_files/paper (variants: base_config + what they change), e.g.
+#   qsub -q capacity -l walltime=48:00:00 -v CONFIG=examples/drive/PAI-AV/train_files/paper/eye_main.yaml,RUN_ID=qdpi_paper_eye_main <this file>
+# Inference-time variant of a trained policy (no training, e.g. token pruning of the baseline), one evaluation:
+#   qsub -v CONFIG=<run>/config.yaml,RUN_ID=<id>,PRETRAINED=<ckpt>,EXTRA="trainer.eval_only=true \
+#        framework.drive.token_pruning.method=hst framework.drive.token_pruning.keep_ratio=0.2" <this file>
 # Run qsub from lib/starVLA. Prereq (once): examples/drive/PAI-AV/prepare_paiav.py (norm stats + eval index).
 # NB: no `set -u` (Aurora lmod init references unbound vars).
 set -eo pipefail

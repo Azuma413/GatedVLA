@@ -1,0 +1,10 @@
+base_config: eye_main.yaml
+run_id: qdpi_paper_abl_two_loss
+# Ablation: no three-path decomposition. EyePolicy / See Less losses on the DiT side: L_full (ungated) + L_gated
+# (gated, flow matching to the ground truth), both updating VLM, DiT and gate; target dropout as in path A on both.
+framework:
+  eye_gate:
+    scheme: standard
+    gated_loss: flow
+    gated_grad: all
+    full_loss_weight: 1.0

@@ -1,0 +1,9 @@
+base_config: eye_main.yaml
+run_id: qdpi_paper_eye_removal_topk
+# Tokens outside the top-20% of the mask per frame are removed from the DiT's cross-attention (bias -inf) on paths B /
+# C and in inference; kept tokens keep their soft m. Without retraining, eye_main's eval/topk_soft and eval/topk_hard
+# are the same removal applied at inference only.
+framework:
+  eye_gate:
+    dit_removal: topk
+    removal_keep: 0.2

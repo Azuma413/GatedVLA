@@ -1,0 +1,19 @@
+base_config: eye_main.yaml
+run_id: qdpi_paper_cmp_s2_input
+# See Less, Specify More (arXiv 2606.02735), visual evidence budget: sigmoid gate on the image-token embeddings before
+# the LLM (scaling, floor 0.1), L_full + L_gated + 0.1 budget loss (rho 0.2), temperature 1.0 -> 0.7 over training,
+# every module trained by both losses. The paper's gate reads a prompt summary; our prompt is fixed, so the gate gets
+# the same [target, ego state] query as eye_main.
+framework:
+  eye_gate:
+    scheme: s2_input
+    parameterization: sigmoid
+    init_keep: 0.2
+    budget: 0.2
+    budget_loss_weight: 0.1
+    full_loss_weight: 1.0
+    gated_loss_weight: 1.0
+    gate_floor: 0.1
+    temperature: 1.0
+    temperature_final: 0.7
+    temperature_anneal_steps: 38400

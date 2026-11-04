@@ -1,0 +1,5 @@
+base_config: eye_main.yaml
+run_id: qdpi_paper_abl_budget_0.4
+framework:
+  eye_gate:
+    budget: 0.4

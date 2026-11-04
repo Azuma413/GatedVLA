@@ -227,12 +227,16 @@ class DiT(ModelMixin, ConfigMixin):
         # interleave_self_attention after this value is applied.
         use_canonical_forward: Optional[bool] = None,
         cross_attention_dim: Optional[int] = None,
+        # Cross-attention at every stride-th block (idx % stride == 0), self-attention elsewhere; None: 2 with
+        # interleave_self_attention, else 1 (the two legacy modes).
+        cross_attention_stride: Optional[int] = None,
         **kwargs,
     ):
         super().__init__()
         if use_canonical_forward is not None:
             interleave_self_attention = bool(use_canonical_forward)
         self._interleave_self_attention = bool(interleave_self_attention)
+        self._cross_stride = int(cross_attention_stride or (2 if self._interleave_self_attention else 1))
         self.attention_head_dim = attention_head_dim
         self.inner_dim = self.config.num_attention_heads * self.config.attention_head_dim
         self.gradient_checkpointing = False
@@ -249,7 +253,7 @@ class DiT(ModelMixin, ConfigMixin):
         all_blocks = []
         for idx in range(self.config.num_layers):
 
-            use_self_attn = idx % 2 == 1 and self._interleave_self_attention
+            use_self_attn = idx % self._cross_stride != 0
             curr_cross_attention_dim = cross_attention_dim if not use_self_attn else None
 
             all_blocks += [
@@ -307,7 +311,7 @@ class DiT(ModelMixin, ConfigMixin):
 
         # Process through transformer blocks
         for idx, block in enumerate(self.transformer_blocks):
-            if idx % 2 == 1 and self._interleave_self_attention:
+            if idx % self._cross_stride != 0:
                 hidden_states = block(
                     hidden_states,
                     attention_mask=None,

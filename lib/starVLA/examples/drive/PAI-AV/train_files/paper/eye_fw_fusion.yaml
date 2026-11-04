@@ -1,0 +1,7 @@
+base_config: eye_fw_stride4.yaml
+run_id: qdpi_paper_eye_fw_fusion
+# Faster-WAM SparseMoT + Interval KV-Fusion: each of the 8 cross blocks reads the softmax-weighted sum of its 4 VLM
+# layers (3 Gated DeltaNet + 1 softmax attention).
+framework:
+  drive:
+    layer_fusion: interval

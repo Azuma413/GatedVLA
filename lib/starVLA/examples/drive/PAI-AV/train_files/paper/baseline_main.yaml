@@ -1,0 +1,11 @@
+base_config: eye_main.yaml
+run_id: qdpi_paper_baseline_main
+# Paper baseline: eye_main without the gate (same inputs, drops, recipe and schedule); policy = path A of eye_main.
+framework:
+  eye_gate:
+    enabled: false
+    scheme: standard
+    eval_controls: false
+trainer:
+  learning_rate:
+    probes: 1.0e-03              # diagnostic probes on the DiT inputs (detached), ungated policy only
