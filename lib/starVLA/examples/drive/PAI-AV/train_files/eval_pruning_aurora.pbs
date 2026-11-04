@@ -1,0 +1,23 @@
+#!/bin/bash
+#PBS -l select=1
+#PBS -l walltime=1:00:00
+#PBS -q debug
+#PBS -A RobustViT
+#PBS -l filesystems=home:flare
+#PBS -j oe
+#PBS -o /lus/flare/projects/RobustViT/hiratsuka/VLA4AD_Research/logs/eval_pruning.out
+
+# Training-free visual-token pruning of a trained ungated policy: one open-loop evaluation (trainer.eval_only) per
+# keep ratio, each through train_qwendrive_pi_aurora.pbs (same environment), W&B run <RUN_PREFIX>_<method>_keep<r>.
+#   qsub -v RUN_DIR=<run dir>,CKPT=<checkpoint dir>,METHOD=hst,RATIOS="0.3 0.2 0.1",RUN_PREFIX=<id> <this file>
+# Run qsub from lib/starVLA.
+set -eo pipefail
+STARVLA_DIR=${STARVLA_DIR:-/lus/flare/projects/RobustViT/hiratsuka/VLA4AD_Research/lib/starVLA}
+METHOD=${METHOD:-hst}
+RATIOS=${RATIOS:-0.3 0.2 0.1}
+cd "${STARVLA_DIR}"
+for r in ${RATIOS}; do
+  CONFIG="${RUN_DIR}/config.yaml" RUN_ID="${RUN_PREFIX}_${METHOD}_keep${r}" PRETRAINED="${CKPT}" \
+  EXTRA="trainer.eval_only=true framework.drive.token_pruning.method=${METHOD} framework.drive.token_pruning.keep_ratio=${r}" \
+    bash examples/drive/PAI-AV/train_files/train_qwendrive_pi_aurora.pbs
+done
