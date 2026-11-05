@@ -7,6 +7,7 @@
 #   - anything else (Traceback, walltime kill, ...) -> not resubmitted, reported in LOG and dropped from STATE
 #
 #   nohup setsid examples/drive/PAI-AV/train_files/auto_resubmit.sh > /dev/null 2>&1 &     (from lib/starVLA)
+#   RELEASE (release.tsv, lines "JOBID RUN_ID"): held jobs released (qrls) once RUN_ID has its final checkpoint
 #   stop: kill $(cat $STATE_DIR/pid)
 set -o pipefail
 REPO_DIR=${REPO_DIR:-/lus/flare/projects/RobustViT/hiratsuka/VLA4AD_Research}
@@ -15,6 +16,7 @@ RUN_ROOT=${RUN_ROOT:-${REPO_DIR}/outputs/qwendrive_pi}
 STATE_DIR=${STATE_DIR:-${RUN_ROOT}/auto_resubmit}
 STATE=${STATE_DIR}/jobs.tsv
 LOG=${STATE_DIR}/auto_resubmit.log
+RELEASE=${STATE_DIR}/release.tsv
 QUEUE=${QUEUE:-capacity}
 WALLTIME=${WALLTIME:-96:00:00}
 TIME_LIMIT_HOURS=${TIME_LIMIT_HOURS:-95.3}
@@ -63,5 +65,18 @@ while true; do
     fi
   done < "${STATE}"
   printf "%s" "${next}" > "${STATE}.tmp" && mv "${STATE}.tmp" "${STATE}"
+  # RELEASE (lines "JOBID RUN_ID"): held job JOBID is released (qrls) once run RUN_ID has its final checkpoint
+  if [ -f "${RELEASE}" ]; then
+    keep=""
+    while read -r job run; do
+      [ -z "${job}" ] && continue
+      if [ -d "$(printf "%s/%s/checkpoints/step_%07d" "${RUN_ROOT}" "${run}" "${MAX_STEPS}")" ]; then
+        if qrls "${job}" < /dev/null >> "${LOG}" 2>&1; then log "released ${job} (${run} finished)"; continue; fi
+        log "qrls ${job} failed; retry next round"
+      fi
+      keep+="${job} ${run}"$'\n'
+    done < "${RELEASE}"
+    printf "%s" "${keep}" > "${RELEASE}.tmp" && mv "${RELEASE}.tmp" "${RELEASE}"
+  fi
   sleep "${INTERVAL}"
 done
