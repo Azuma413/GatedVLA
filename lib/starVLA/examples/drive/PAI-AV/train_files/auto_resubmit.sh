@@ -8,6 +8,7 @@
 #
 #   nohup setsid examples/drive/PAI-AV/train_files/auto_resubmit.sh > /dev/null 2>&1 &     (from lib/starVLA)
 #   RELEASE (release.tsv, lines "JOBID RUN_ID"): held jobs released (qrls) once RUN_ID has its final checkpoint
+#   PENDING (pending.tsv, lines "RUN_ID CONFIG"): new runs submitted in order whenever the queue has room
 #   stop: kill $(cat $STATE_DIR/pid)
 set -o pipefail
 REPO_DIR=${REPO_DIR:-/lus/flare/projects/RobustViT/hiratsuka/VLA4AD_Research}
@@ -17,6 +18,7 @@ STATE_DIR=${STATE_DIR:-${RUN_ROOT}/auto_resubmit}
 STATE=${STATE_DIR}/jobs.tsv
 LOG=${STATE_DIR}/auto_resubmit.log
 RELEASE=${STATE_DIR}/release.tsv
+PENDING=${STATE_DIR}/pending.tsv
 QUEUE=${QUEUE:-capacity}
 WALLTIME=${WALLTIME:-96:00:00}
 TIME_LIMIT_HOURS=${TIME_LIMIT_HOURS:-95.3}
@@ -64,6 +66,26 @@ while true; do
       next+="${run} ${job} ${config}"$'\n'
     fi
   done < "${STATE}"
+  # PENDING (lines "RUN_ID CONFIG"): new runs, submitted in order while the queue has room, then watched as above
+  if [ -f "${PENDING}" ]; then
+    left=""
+    while read -r run config; do
+      [ -z "${run}" ] && continue
+      if [ "${n_queued}" -lt "${MAX_QUEUED}" ]; then
+        new=$(qsub -q "${QUEUE}" -l walltime="${WALLTIME}" \
+          -v CONFIG="${config}",RUN_ID="${run}",TIME_LIMIT_HOURS="${TIME_LIMIT_HOURS}" "${PBS_SCRIPT}" 2>&1 < /dev/null)
+        if [[ "${new}" == *aurora-pbs* ]]; then
+          log "${run}: submitted ${new} (walltime ${WALLTIME})"
+          n_queued=$((n_queued + 1))
+          next+="${run} ${new} ${config}"$'\n'
+          continue
+        fi
+        log "${run}: qsub failed (${new}); retry next round"
+      fi
+      left+="${run} ${config}"$'\n'
+    done < "${PENDING}"
+    printf "%s" "${left}" > "${PENDING}.tmp" && mv "${PENDING}.tmp" "${PENDING}"
+  fi
   printf "%s" "${next}" > "${STATE}.tmp" && mv "${STATE}.tmp" "${STATE}"
   # RELEASE (lines "JOBID RUN_ID"): held job JOBID is released (qrls) once run RUN_ID has its final checkpoint
   if [ -f "${RELEASE}" ]; then
