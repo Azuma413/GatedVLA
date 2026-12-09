@@ -73,6 +73,26 @@ class QwenDrivePIConfig(AbstractPolicyConfig):
     # Replays the expert's denoising loop from a CUDA graph; same numerics, a fraction of the launch overhead.
     cuda_graph_expert: bool = True
 
+    # Ego-motion controls (closed-loop probes of the ego-motion reliance; both off serves the policy as trained).
+    # withhold_history: the ego history is withheld as in training's history dropout and starVLA's "nohistory"
+    # eval control (history flag 0, past steps and acc_lon zeroed); runs trained with drive.history_flag only.
+    withhold_history: bool = False
+    # withhold_current_speed: the speed at t0 is zeroed in the normalized state too, so the model gets no ego
+    # speed at all (training never drops it); the controls are still integrated from the true current speed.
+    withhold_current_speed: bool = False
+
+    # Rollout recording for offline RL (starVLA framework.driftq): with record_dir set, every plan writes
+    # <record_dir>/<session_uuid>/<anchor timestamp_us>.npz with the model inputs (JPEG frames, normalized state,
+    # target point, v0) and the served normalized action chunk; build_driftq_transitions.py joins them with the
+    # rollouts' metrics.parquet into rewarded transitions.
+    record_dir: str | None = None
+    record_jpeg_quality: int = 90
+    # Exploration while recording: with probability explore_prob a plan's normalized acceleration channel is
+    # shifted by one offset ~ N(0, explore_accel_std²) for the whole chunk (brakes harder / later, accelerates
+    # more), so the data holds the outcomes of other longitudinal choices than the policy's own.
+    explore_prob: float = 0.0
+    explore_accel_std: float = 0.0
+
     # -- Bundle files, relative to the directory of policy_config.evaluation_checkpoint_file --
 
     # The starVLA run config.yaml of the checkpoint.

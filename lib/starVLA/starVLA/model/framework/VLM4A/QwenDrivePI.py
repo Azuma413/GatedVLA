@@ -237,6 +237,63 @@ class QwenDrivePIDefaultConfig:
         }
     )
 
+    # === Lead-object / time-to-collision readout of the action expert (``ttc``) ===
+    # A head on the DiT's future tokens (mean over the tokens -> MLP) predicts the dataset's lead-object targets
+    # (datasets.vla_data.lead_labels; pai_av_drive.lead_object): has_lead (BCE), gap / max_range and closing / 10 m/s
+    # (on samples with a lead) and 1/TTC (all samples). The action tokens self-attend to the future tokens, so the
+    # policy itself has to carry the lead object's distance and closing speed, read from the image through the
+    # cross-attention. With eye_gate.scheme three_path the loss is added on the paths listed in ``paths``:
+    #   A  ungated, VLM + DiT (+ head)          B  inference path, DiT (mask fixed)
+    #   C  gated without target, gate only (added to gate_loss; its DiT gradients are dropped by the trainer), so the
+    #      mask is trained to keep what the frozen expert needs for the lead object.
+    # Inference returns the prediction of the main path as ``lead_pred`` [p_lead, gap_m, closing_mps, inv_ttc].
+    ttc: dict = field(
+        default_factory=lambda: {
+            "enabled": False,
+            "loss_weight": 0.1,
+            "hidden_dim": 256,
+            "max_range_m": 80.0,  # gap normalisation, = lead_object's max_range_m
+            "paths": ["A", "B", "C"],
+        }
+    )
+
+    # === Drift Q-Learning fine-tuning (``driftq``, DriftQL arXiv 2606.00350, offline RL on rewarded transitions) ===
+    # Actor: the action expert as a one-step generator a = f(s, ε) = ε + v(ε, t = 0) (the flow head's first Euler step
+    # with dt = 1; set action_model.num_inference_timesteps 1 so inference samples the same map). The action is the
+    # whole chunk (action_horizon x action_dim, normalised), the transition the replanning interval.
+    # Actor loss  α·L_drift + L_Q  (Eq. 11-12):
+    #   L_drift = mean_i ‖a_i − sg(a_i + V(a_i))‖², V(a_i) = (a⁺ − a_i) − Σ_{k≠i} w_ik (a_k − a_i),
+    #   w_i· = softmax_{k≠i}(−‖a_i − a_k‖² / (2 τ_d² d_a)), N = num_samples actions per state, a⁺ the dataset action;
+    #   L_Q = −mean_i ½ (Q₁ + Q₂)(s, a_i) with the critics' parameters held fixed (the gradient reaches the actor only).
+    # Critic: clipped double Q (two independent critics), y = r + γ (1 − done) min_j Q'_j(s', f(s', ε')), Polyak targets.
+    # The critic reads the VLM's final hidden states (attention pooling with learned queries, ungated, no gradient into
+    # the VLM), the DiT state (flags included) and the chunk. With actor_grad_to_gate the actor runs on the gated
+    # inference path with the mask's gradient on, so L_Q trains the mask: tokens are kept when they change the value.
+    # The VLM (and its projectors) run without gradient (freeze_vlm). Batches carry reward / done / next (see
+    # dataloader/driftq_transitions.py).
+    driftq: dict = field(
+        default_factory=lambda: {
+            "enabled": False,
+            "num_samples": 16,  # N generated chunks per state (paper default 32)
+            "alpha": 10.0,  # weight of L_drift (paper: tuned per task, 3 .. 4500)
+            "drift_temp": 0.5,  # τ_d of the repulsion kernel (paper default)
+            "drift_clip": None,  # clip of the drift target in the normalised action space (paper: [-1, 1]); null: none
+            "drift_on": "all",  # "all" samples or "expert" (PAI-AV logs) only get the drift (attraction) term
+            "q_normalize": False,  # L_Q / mean|Q| (TD3+BC); the paper does not normalise
+            "gamma": 0.95,  # discount per transition (0.5 s replanning: ~10 s horizon)
+            "tau": 0.005,  # Polyak rate of the target critics
+            "critic_hidden": 512,
+            "critic_layers": 4,
+            "critic_queries": 4,
+            "critic_loss_weight": 1.0,
+            # Training steps with L_Q off (drift + critic only): the flow head's one-step map starts far from the data
+            # (it was trained for num_inference_timesteps Euler steps), and the critics start untrained.
+            "q_warmup_steps": 1000,
+            "actor_grad_to_gate": True,
+            "freeze_vlm": True,
+        }
+    )
+
     # === Decision anchors (AnchorVLA-style, see module docstring) ===
     anchor: dict = field(
         default_factory=lambda: {
@@ -354,6 +411,54 @@ class PooledProbe(nn.Module):
         x = x.to(self.score.weight.dtype)  # parameters may be bf16 under FSDP mixed precision
         w = self.score(x).float().squeeze(-1).masked_fill(~mask, float("-inf")).softmax(-1)
         return self.mlp((w[..., None] * x.float()).sum(1).to(x.dtype)).float()
+
+
+class DriftCritic(nn.Module):
+    """Q(s, a): attention pooling (learned queries) over the VLM's final hidden states + the flattened DiT state and
+    action chunk -> MLP (LayerNorm + GELU, as DriftQL / FQL) -> scalar."""
+
+    def __init__(self, vl_width: int, state_size: int, action_size: int, hidden: int = 512, layers: int = 4,
+                 queries: int = 4, heads: int = 8):
+        super().__init__()
+        self.proj = nn.Sequential(nn.LayerNorm(vl_width), nn.Linear(vl_width, hidden))
+        self.queries = nn.Parameter(torch.randn(queries, hidden) * 0.02)
+        self.pool = nn.MultiheadAttention(hidden, heads, batch_first=True)
+        dims = [queries * hidden + state_size + action_size] + [hidden] * layers
+        mlp = []
+        for a, b in zip(dims[:-1], dims[1:]):
+            mlp += [nn.Linear(a, b), nn.LayerNorm(b), nn.GELU()]
+        self.mlp = nn.Sequential(*mlp, nn.Linear(hidden, 1))
+
+    def features(self, hidden: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """VLM hidden (B, L, W), valid mask (B, L) bool -> pooled (B, queries · hidden)."""
+        kv = self.proj(hidden.to(self.proj[1].weight.dtype))
+        q = self.queries[None].expand(kv.shape[0], -1, -1).to(kv.dtype)
+        pooled, _ = self.pool(q, kv, kv, key_padding_mask=~mask, need_weights=False)
+        return pooled.flatten(1)
+
+    def forward(self, feats: torch.Tensor, state: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+        """feats (B, F) from ``features``, state (B, T, S), action (B, H, A) -> Q (B,)."""
+        dtype = self.mlp[0].weight.dtype
+        x = torch.cat([feats.to(dtype), state.flatten(1).to(dtype), action.flatten(1).to(dtype)], dim=1)
+        return self.mlp(x).squeeze(-1).float()
+
+
+def drift_loss(actions: torch.Tensor, data_action: torch.Tensor, temp: float, clip: Optional[float] = None) -> torch.Tensor:
+    """DriftQL's single-positive drifting loss (Eq. 6-11). actions (B, N, D) generated, data_action (B, D) -> (B,)
+    mean over the N samples of ‖a_i − sg(a_i + V(a_i))‖²."""
+    a = actions.float()
+    with torch.no_grad():
+        n, d = a.shape[1], a.shape[2]
+        diff = a[:, None, :, :] - a[:, :, None, :]  # [b, i, k] = a_k − a_i
+        logits = -(diff**2).sum(-1) / (2.0 * temp**2 * d)
+        logits = logits.masked_fill(torch.eye(n, dtype=torch.bool, device=a.device), float("-inf"))
+        w = logits.softmax(-1) if n > 1 else torch.zeros_like(logits)  # (B, N, N), row i over k ≠ i
+        v_neg = (w[..., None] * diff).sum(2)
+        v_pos = data_action.float()[:, None, :] - a
+        target = a + v_pos - v_neg
+        if clip is not None:
+            target = target.clamp(-clip, clip)
+    return ((a - target) ** 2).sum(-1).mean(1)
 
 
 class ViewGate(nn.Module):
@@ -581,6 +686,41 @@ class Qwen_Drive_PI(baseframework):
         self.anchor_enabled = bool(anchor_cfg.get("enabled", False))
         if self.anchor_enabled:
             self._init_anchor(anchor_cfg, llm_hidden_size)
+
+        dq_cfg = self.config.framework.get("driftq", None) or {}
+        self.driftq_enabled = bool(dq_cfg.get("enabled", False))
+        if self.driftq_enabled:
+            if self.anchor_enabled or (bool(gate_cfg.get("enabled", False)) and str(gate_cfg.get("scheme", "standard"))
+                                       not in ("three_path", "standard")):
+                raise NotImplementedError("driftq: ungated policy or a DiT-side gate (eye_gate.scheme three_path / standard)")
+            if int(action_cfg.num_inference_timesteps) != 1 or self.head_objective != "flow":
+                raise ValueError("driftq samples a = ε + v(ε, 0): set action_model.num_inference_timesteps 1 (flow head)")
+            state_size = self.state_horizon * int(action_cfg.state_dim)
+            action_size = self.action_horizon * int(action_cfg.action_dim)
+            make = lambda: DriftCritic(  # noqa: E731
+                llm_hidden_size, state_size, action_size, int(dq_cfg.get("critic_hidden", 512)),
+                int(dq_cfg.get("critic_layers", 4)), int(dq_cfg.get("critic_queries", 4)),
+            )
+            self.driftq_critic = nn.ModuleList([make(), make()])
+            self.driftq_target = nn.ModuleList([make(), make()])
+            self.driftq_target.load_state_dict(self.driftq_critic.state_dict())
+            self.driftq_target.requires_grad_(False)
+            self.register_buffer("driftq_step", torch.zeros((), dtype=torch.long))  # training forwards (q_warmup_steps)
+
+        ttc_cfg = self.config.framework.get("ttc", None) or {}
+        self.ttc_enabled = bool(ttc_cfg.get("enabled", False))
+        if self.ttc_enabled:
+            hidden = int(ttc_cfg.get("hidden_dim", 256))
+            self.ttc_head = nn.Sequential(
+                nn.LayerNorm(self.action_dit_hidden_dim), nn.Linear(self.action_dit_hidden_dim, hidden), nn.GELU(),
+                nn.Linear(hidden, 4),
+            )
+            self.ttc_paths = {str(p) for p in ttc_cfg.get("paths", ["A", "B", "C"])}
+            if not self.ttc_paths <= {"A", "B", "C"}:
+                raise ValueError(f"ttc.paths must be a subset of A / B / C, got {sorted(self.ttc_paths)}")
+            gate_scheme = str(gate_cfg.get("scheme", "standard"))
+            if self.anchor_enabled or (bool(gate_cfg.get("enabled", False)) and gate_scheme != "three_path"):
+                raise NotImplementedError("ttc is implemented for the ungated policy and eye_gate.scheme three_path")
 
         drive_cfg = self.config.framework.drive
         self.prompt = str(drive_cfg.get("prompt", "predict trajectory"))
@@ -1143,6 +1283,8 @@ class Qwen_Drive_PI(baseframework):
         if predict:
             with torch.no_grad():
                 return self._predict(examples)
+        if self.driftq_enabled:
+            return self._driftq_losses(examples)
         batch_images, instructions, state = self._prepare_inputs(examples)
         if self.vlm_keep:
             return self._vlm_keep_losses(examples, batch_images, instructions, state)
@@ -1193,13 +1335,18 @@ class Qwen_Drive_PI(baseframework):
             else:
                 noise = torch.randn(flow_target.shape, device=device, dtype=dtype)
                 t = self.action_model.sample_time(flow_target.shape[0], device=device, dtype=dtype)
-            flow, v_pred = self.action_model(
+            flow, v_pred, *hidden = self.action_model(
                 vl_embs_list, flow_target, state_t, encoder_attention_mask=attention_mask.repeat(repeat, 1),
                 query_bias=query_bias, loss_type=loss_type, noise=noise, t=t, return_velocity=True,
+                return_hidden=self.ttc_enabled,
             )
             if self.anchor_enabled:
                 out["loss_flow"] = flow.detach()
             out["action_loss"] = total + flow_weight * flow
+            if self.ttc_enabled:
+                loss_ttc, logs = self._ttc_loss(hidden[0], self._lead_targets(examples, device))
+                out["action_loss"] = out["action_loss"] + loss_ttc
+                out.update(logs)
             if self.diagnostics:
                 out["loss_head"] = flow.detach()  # action_loss below also carries the probes' losses
                 err = ((v_pred.float() - (flow_target - noise).float()) ** 2).mean(dim=(0, 1))  # per action dim
@@ -1223,7 +1370,7 @@ class Qwen_Drive_PI(baseframework):
             if states is None:
                 raise ValueError("eye_gate.scheme three_path needs drive.target_flag and a target point in the state")
             return self._three_path_losses(out, total, gate_inputs, attention_mask, vl_embs_list, flow_target, states,
-                                           repeat, device, dtype)
+                                           repeat, device, dtype, examples=examples)
         if self.gate_mode == "learned" and str(gate_cfg.get("scheme", "standard")) == "textdrop":
             return self._textdrop_losses(out, total, gate_inputs, attention_mask, vl_embs_list, flow_target, state_t,
                                          query_bias, flow_weight, loss_type, repeat, device, dtype)
@@ -1504,7 +1651,7 @@ class Qwen_Drive_PI(baseframework):
         return out
 
     def _three_path_losses(self, out, total, gate_inputs, attention_mask, vl_embs_list, flow_target, states, repeat,
-                           device, dtype) -> dict:
+                           device, dtype, examples: Optional[List[dict]] = None) -> dict:
         """eye_gate.scheme = three_path. One VLM forward; mask on the DiT cross-attention; same (noise, t) for all:
         A  ungated, target dropped with p = drive.target_dropout   -> flow matching      -> VLM + DiT
         B  gated (m fixed), target given                           -> |v_B - sg v_A|^2   -> DiT
@@ -1524,12 +1671,20 @@ class Qwen_Drive_PI(baseframework):
         noise = torch.randn(flow_target.shape, device=device, dtype=dtype)
         t = self.action_model.sample_time(flow_target.shape[0], device=device, dtype=dtype)
 
-        def run(keep_or_none, embs, state):
-            bias = self._cross_attention_bias(attention_mask, keep_or_none, dtype).repeat(repeat, 1)
-            return self.action_model(embs, flow_target, state, encoder_attention_mask=bias, noise=noise, t=t,
-                                     return_velocity=True)
+        ttc_paths = self.ttc_paths if self.ttc_enabled else set()
+        lead = self._lead_targets(examples, device) if ttc_paths else None
+        ttc_terms = {}
 
-        loss_a, v_a = run(None, vl_embs_list, states["dropped"])
+        def run(keep_or_none, embs, state, path=None):
+            bias = self._cross_attention_bias(attention_mask, keep_or_none, dtype).repeat(repeat, 1)
+            res = self.action_model(embs, flow_target, state, encoder_attention_mask=bias, noise=noise, t=t,
+                                    return_velocity=True, return_hidden=path in ttc_paths)
+            if path in ttc_paths:
+                ttc_terms[path], logs = self._ttc_loss(res[2], lead, prefix=f"_{path}")
+                out.update(logs)
+            return res[:2]
+
+        loss_a, v_a = run(None, vl_embs_list, states["dropped"], path="A")
         teacher, w = v_a.detach().float(), states["present"]
 
         def distill(v):
@@ -1537,7 +1692,7 @@ class Qwen_Drive_PI(baseframework):
             return (per * w).sum() / w.sum().clamp(min=1.0)
 
         detached = [h.detach() for h in vl_embs_list]
-        _, v_b = run(keep if gate_on_b else keep.detach(), detached, states["full"])
+        _, v_b = run(keep if gate_on_b else keep.detach(), detached, states["full"], path="B")
         loss_b = distill(v_b)
         out.update(loss_a=loss_a.detach(), loss_b=loss_b.detach())
         shuffled = self._shuffled_keep(keep.detach(), view_ids)
@@ -1548,9 +1703,10 @@ class Qwen_Drive_PI(baseframework):
             budget_term = float(gate_cfg.budget_loss_weight) * loss_budget
             out["loss_budget"] = loss_budget.detach()
         if learned and not gate_on_b:
-            _, v_c = run(keep, detached, states["none"])
+            _, v_c = run(keep, detached, states["none"], path="C")
             loss_c = distill(v_c)
-            out["gate_loss"] = loss_c + budget_term  # gate only (the trainer drops its DiT gradients)
+            # gate only (the trainer drops its DiT gradients); + the TTC readout through the frozen expert (ttc.paths C)
+            out["gate_loss"] = loss_c + budget_term + ttc_terms.pop("C", 0.0)
             out["loss_c"] = loss_c.detach()
         elif gate_on_b:
             total = total + budget_term
@@ -1568,7 +1724,9 @@ class Qwen_Drive_PI(baseframework):
         keep_mean = self._keep_stats(keep_soft, view_ids)
         for v in range(self.num_views):
             out[f"keep_view{v}"] = keep_mean[:, v].mean().detach()
-        out["action_loss"] = total + loss_a + loss_b
+        if "C" in ttc_terms:  # no gate path C (random_scores / gate_path B): not part of any loss
+            ttc_terms.pop("C")
+        out["action_loss"] = total + loss_a + loss_b + sum(ttc_terms.values())
         return out
 
     def _textdrop_losses(self, out, total, gate_inputs, attention_mask, vl_embs_list, flow_target, state_t,
@@ -1613,6 +1771,180 @@ class Qwen_Drive_PI(baseframework):
         out["action_loss"] = total + flow_weight * loss_gated
         return out
 
+    # ------------------------------------------------------------------
+    # Drift Q-Learning (framework.driftq)
+    # ------------------------------------------------------------------
+    def _driftq_observe(self, examples: List[dict]) -> dict:
+        """One observation batch -> what the actor and the critic read: VLM features (no gradient with freeze_vlm),
+        cross-attention mask (gated: keep values, gradient on with actor_grad_to_gate), the DiT state (target given,
+        ``history_present`` per example) and the critic's pooled-feature input."""
+        dq = self.config.framework.driftq
+        batch_images, instructions, state = self._prepare_inputs(examples)
+        with torch.no_grad() if bool(dq.get("freeze_vlm", True)) else nullcontext():
+            vl_embs_list, attention_mask, gate_inputs = self._encode_vl_hidden_states(batch_images, instructions)
+        device, dtype = vl_embs_list[-1].device, self._head_dtype()
+        vl_embs_list = [h.to(dtype) for h in vl_embs_list]
+        bias, keep = None, None
+        if self.gate_enabled:
+            gate_target = self._gate_target(examples, device)
+            if gate_target is not None:
+                gate_inputs["target"] = gate_target
+            gate_in = dict(gate_inputs, final_hidden=gate_inputs["final_hidden"].detach())
+            keep = self._gate_keep(gate_in, attention_mask)
+            if self.dit_removal == "topk":
+                keep = self._topk_keep(keep, gate_inputs["view_ids"])
+            if not bool(dq.get("actor_grad_to_gate", True)):
+                keep = keep.detach()
+        bias = self._cross_attention_bias(attention_mask, keep, dtype)
+        state_t = torch.as_tensor(state, device=device, dtype=dtype)
+        if self.target_flag:
+            ones = torch.ones(state_t.shape[0], device=device)
+            hist = (torch.tensor([float(e.get("history_present", 1.0)) for e in examples], device=device)
+                    if self.history_flag else None)
+            state_t = self._flag_state(state_t, ones, hist)
+        return {"vl": vl_embs_list, "bias": bias, "state": state_t, "keep": keep, "view_ids": gate_inputs["view_ids"],
+                "hidden": gate_inputs["final_hidden"].detach(), "mask": attention_mask}
+
+    def _driftq_act(self, obs: dict, num: int, noise: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """One-step actor a = ε + v(ε, t = 0), ``num`` samples per state -> (B, num, H, A)."""
+        b = obs["state"].shape[0]
+        shape = (b * num, self.action_horizon, self.action_model.action_dim)
+        dtype = obs["state"].dtype
+        eps = torch.randn(shape, device=obs["state"].device, dtype=dtype) if noise is None else noise.to(dtype)
+        rep = lambda x: x.repeat_interleave(num, dim=0)  # noqa: E731
+        repeated = {}  # self-attention blocks alias the preceding cross block's entry: repeat each tensor once
+        for h in obs["vl"]:
+            repeated.setdefault(id(h), rep(h))
+        _, v = self.action_model(
+            [repeated[id(h)] for h in obs["vl"]], eps, rep(obs["state"]), encoder_attention_mask=rep(obs["bias"]),
+            noise=eps,
+            t=torch.zeros(b * num, device=eps.device, dtype=dtype), return_velocity=True,
+        )
+        return (eps + v).unflatten(0, (b, num))
+
+    def _driftq_q(self, critics: nn.ModuleList, feats: list, state: torch.Tensor, action: torch.Tensor,
+                  frozen: bool = False) -> torch.Tensor:
+        """(2, B') Q values of both critics; ``frozen``: the critics' parameters detached (gradient to the action
+        only, for the actor's L_Q)."""
+        out = []
+        for critic, f in zip(critics, feats):
+            if frozen:
+                params = {k: v.detach() for k, v in critic.named_parameters()}
+                out.append(torch.func.functional_call(critic, params, (f.detach(), state, action)))
+            else:
+                out.append(critic(f, state, action))
+        return torch.stack(out)
+
+    def _driftq_losses(self, examples: List[dict]) -> dict:
+        dq = self.config.framework.driftq
+        n = int(dq.get("num_samples", 16))
+        obs = self._driftq_observe(examples)
+        device = obs["state"].device
+        b = obs["state"].shape[0]
+        data_action = torch.as_tensor(np.stack([np.asarray(ex["action"], np.float32) for ex in examples]),
+                                      device=device)[:, -self.action_horizon:]
+        reward = torch.as_tensor([float(ex["reward"]) for ex in examples], device=device)
+        done = torch.as_tensor([float(ex["done"]) for ex in examples], device=device)
+        has_next = torch.as_tensor([float(ex.get("next") is not None) for ex in examples], device=device)
+        out = {}
+
+        # critic: clipped double-Q Bellman regression on the dataset action
+        feats = [c.features(obs["hidden"], obs["mask"]) for c in self.driftq_critic]
+        q_data = self._driftq_q(self.driftq_critic, feats, obs["state"].detach(), data_action)
+        with torch.no_grad():
+            y = reward.clone()
+            nxt = [ex["next"] for ex in examples if ex.get("next") is not None]
+            if nxt:
+                nobs = self._driftq_observe(nxt)
+                a_next = self._driftq_act(nobs, 1)[:, 0]
+                tfeats = [c.features(nobs["hidden"], nobs["mask"]) for c in self.driftq_target]
+                q_next = self._driftq_q(self.driftq_target, tfeats, nobs["state"], a_next).min(0).values
+                full = torch.zeros(b, device=device)
+                full[has_next > 0] = q_next
+                y = y + float(dq.get("gamma", 0.95)) * (1.0 - done) * has_next * full
+            # a transition without a next observation is a truncation: no target unless it ended (done)
+            w_td = torch.maximum(has_next, done)
+        td = ((q_data - y[None]) ** 2 * w_td[None]).sum(1) / w_td.sum().clamp(min=1.0)
+        loss_critic = td.sum()
+        out.update(loss_critic=loss_critic.detach(), q_data=q_data.mean().detach(), q_target=y.mean().detach())
+
+        # actor: α·L_drift + L_Q on N one-step samples per state
+        actions = self._driftq_act(obs, n)  # (B, N, H, A)
+        flat = actions.flatten(2)
+        drift = drift_loss(flat, data_action.flatten(1), float(dq.get("drift_temp", 0.5)),
+                           None if dq.get("drift_clip") is None else float(dq.drift_clip))
+        if str(dq.get("drift_on", "all")) == "expert":
+            w_drift = torch.as_tensor([float(ex.get("meta", {}).get("source") == "expert") for ex in examples],
+                                      device=device)
+        else:
+            w_drift = torch.ones(b, device=device)
+        loss_drift = (drift * w_drift).sum() / w_drift.sum().clamp(min=1.0)
+        rep = lambda x: x.repeat_interleave(n, dim=0)  # noqa: E731
+        q_pi = self._driftq_q(self.driftq_critic, [rep(f) for f in feats], rep(obs["state"]), actions.flatten(0, 1),
+                              frozen=True).mean(0)
+        loss_q = -q_pi.mean()
+        if bool(dq.get("q_normalize", False)):
+            loss_q = loss_q / q_pi.detach().abs().mean().clamp(min=1e-6)
+        if self.training:
+            self.driftq_step += 1
+        q_on = float(int(self.driftq_step) > int(dq.get("q_warmup_steps", 0)))
+        loss_actor = float(dq.get("alpha", 10.0)) * loss_drift + q_on * loss_q
+        out.update(loss_drift=loss_drift.detach(), loss_q=loss_q.detach(), q_pi=q_pi.mean().detach(),
+                   q_on=torch.tensor(q_on),
+                   action_spread=flat.std(1).mean().detach(), reward=reward.mean().detach(), done_frac=done.mean())
+        if obs["keep"] is not None:
+            keep_mean = self._keep_stats(obs["keep"].detach(), obs["view_ids"])
+            for v in range(keep_mean.shape[1]):
+                out[f"keep_view{v}"] = keep_mean[:, v].mean()
+        out["action_loss"] = loss_actor + float(dq.get("critic_loss_weight", 1.0)) * loss_critic
+        return out
+
+    @torch.no_grad()
+    def driftq_update_target(self) -> None:
+        """Polyak update of the target critics (the trainer calls it after every optimizer step)."""
+        if not self.driftq_enabled:
+            return
+        tau = float(self.config.framework.driftq.get("tau", 0.005))
+        for t, p in zip(self.driftq_target.parameters(), self.driftq_critic.parameters()):
+            t.mul_(1.0 - tau).add_(p.detach(), alpha=tau)
+
+    # ------------------------------------------------------------------
+    # Lead-object / TTC readout (framework.ttc)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _lead_targets(examples: List[dict], device) -> torch.Tensor:
+        """(B, 5) pai_av_drive.LEAD_NAMES [valid, has_lead, gap_m, closing_mps, inv_ttc]; valid 0 without labels."""
+        rows = [np.asarray(ex.get("meta", {}).get("lead", np.zeros(5)), dtype=np.float32) for ex in examples]
+        return torch.as_tensor(np.stack(rows), device=device)
+
+    def _ttc_raw(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Future-token DiT output (B, T, D) -> (B, 4) [has_lead logit, gap / max_range, closing / 10, inv_ttc]."""
+        return self.ttc_head(hidden.mean(1).to(self.ttc_head[1].weight.dtype)).float()
+
+    def _ttc_loss(self, hidden: torch.Tensor, targets: torch.Tensor, prefix: str = "") -> tuple:
+        """TTC readout loss on ``hidden`` (B·repeat, T, D) against ``targets`` (B, 5) -> (loss, scalar logs)."""
+        repeat = hidden.shape[0] // targets.shape[0]
+        tgt = targets.repeat(repeat, 1)
+        raw = self._ttc_raw(hidden)
+        valid, lead = tgt[:, 0], tgt[:, 0] * tgt[:, 1]
+        max_range = float(self.config.framework.ttc.get("max_range_m", 80.0))
+        n_valid, n_lead = valid.sum().clamp(min=1.0), lead.sum().clamp(min=1.0)
+        l_has = (F.binary_cross_entropy_with_logits(raw[:, 0], tgt[:, 1], reduction="none") * valid).sum() / n_valid
+        l_gap = (((raw[:, 1] - tgt[:, 2] / max_range) ** 2) * lead).sum() / n_lead
+        l_close = (F.smooth_l1_loss(raw[:, 2], tgt[:, 3] / 10.0, reduction="none") * lead).sum() / n_lead
+        l_inv = (((raw[:, 3] - tgt[:, 4]) ** 2) * valid).sum() / n_valid
+        loss = float(self.config.framework.ttc.get("loss_weight", 0.1)) * (l_has + l_gap + l_close + l_inv)
+        logs = {f"ttc{prefix}_has_lead": l_has.detach(), f"ttc{prefix}_gap": l_gap.detach(),
+                f"ttc{prefix}_closing": l_close.detach(), f"ttc{prefix}_inv_ttc": l_inv.detach()}
+        return loss, logs
+
+    def _ttc_decode(self, hidden: torch.Tensor) -> np.ndarray:
+        """(B, 4) [p_lead, gap_m, closing_mps, inv_ttc] for evaluation / closed-loop logs."""
+        raw = self._ttc_raw(hidden)
+        max_range = float(self.config.framework.ttc.get("max_range_m", 80.0))
+        dec = torch.stack([raw[:, 0].sigmoid(), raw[:, 1] * max_range, raw[:, 2] * 10.0, raw[:, 3]], dim=1)
+        return dec.cpu().numpy()
+
     @staticmethod
     def _probe_targets(examples: List[dict], device) -> torch.Tensor:
         """(B, 3) probe targets from the ground-truth future positions: final lateral offset / 10 m, lateral at
@@ -1643,7 +1975,10 @@ class Qwen_Drive_PI(baseframework):
         if self.target_flag and state_t is not None:  # inference: target given; the controls also run without it
             ones = torch.ones(state_t.shape[0], device=device)
             raw = state_t
-            state_t, state_none = self._flag_state(raw, ones), self._flag_state(raw, torch.zeros_like(ones))
+            # an example's "history_present" 0 withholds its ego history, as the "nohistory" control does
+            hist = (torch.tensor([float(e.get("history_present", 1.0)) for e in examples], device=device)
+                    if self.history_flag else None)
+            state_t, state_none = self._flag_state(raw, ones, hist), self._flag_state(raw, torch.zeros_like(ones), hist)
             state_nohist = self._flag_state(raw, ones, torch.zeros_like(ones)) if self.history_flag else None
 
         out = {}
@@ -1707,6 +2042,9 @@ class Qwen_Drive_PI(baseframework):
                 diag_probe = CrossAttentionProbe(self.action_model.model, self.cross_layer_ids, stats=True, key_mask=img_keys)
                 diag_probe.__enter__()
             pred_actions = self._head_predict(vl_embs_list, state_t, encoder_mask, noise)
+            if self.ttc_enabled:
+                pred_actions, ttc_hidden = pred_actions
+                out["lead_pred"] = self._ttc_decode(ttc_hidden)
             if diag:
                 diag_probe.__exit__()
                 visual_all = (gate_inputs["view_ids"] >= 0) & attention_mask
@@ -1723,6 +2061,8 @@ class Qwen_Drive_PI(baseframework):
                 black = [[Image.new("RGB", img.size) for img in frames] for frames in batch_images]
                 vl_black, mask_black, _ = self._encode_vl_hidden_states(black, instructions)
                 pred = self._head_predict([h.to(dtype) for h in vl_black], state_t, mask_black, noise)
+                if self.ttc_enabled:
+                    pred = pred[0]
                 out["control_actions"] = {"noimage": pred.float().cpu().numpy()}
         if probe is not None:
             probe.__exit__()
@@ -1758,14 +2098,18 @@ class Qwen_Drive_PI(baseframework):
         return out
 
     def _head_predict(self, vl_embs_list, state_t, encoder_mask, noise):
-        """Sampled actions: flow -> num_inference_timesteps Euler steps from noise; regress -> one step from x = 0."""
+        """Sampled actions: flow -> num_inference_timesteps Euler steps from noise; regress -> one step from x = 0.
+        With ttc: (actions, future-token output of the last step)."""
+        # return_hidden only when needed: the closed-loop driver wraps predict_action in samplers without it
+        extra = {"return_hidden": True} if self.ttc_enabled else {}
         if self.head_objective != "regress":
-            return self.action_model.predict_action(vl_embs_list, state_t, encoder_attention_mask=encoder_mask, noise=noise)
+            return self.action_model.predict_action(vl_embs_list, state_t, encoder_attention_mask=encoder_mask, noise=noise,
+                                                    **extra)
         steps = self.action_model.num_inference_timesteps
         self.action_model.num_inference_timesteps = 1
         try:
             return self.action_model.predict_action(
-                vl_embs_list, state_t, encoder_attention_mask=encoder_mask, noise=torch.zeros_like(noise)
+                vl_embs_list, state_t, encoder_attention_mask=encoder_mask, noise=torch.zeros_like(noise), **extra,
             )
         finally:
             self.action_model.num_inference_timesteps = steps

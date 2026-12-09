@@ -559,6 +559,7 @@ class GarageDriver(egodriver_pb2_grpc.EgodriverServiceServicer):
         )
         if route_metadata is not None:
             session.scene_api.set_route(route_metadata)
+        anchor_us = session.scene_api.newest_timestamp_us
         scene_api = session.scene_api.snapshot()
 
         with self._inference_lock:
@@ -568,6 +569,8 @@ class GarageDriver(egodriver_pb2_grpc.EgodriverServiceServicer):
                 target_point_distances_m,
             ).apply(lambda tensor: tensor.unsqueeze(0))
             device = next(policy.parameters()).device
+            if hasattr(policy, "record_context"):  # rollout recording (QwenDrivePIConfig.record_dir)
+                policy.record_context = (session_uuid, int(anchor_us or 0))
             with torch.no_grad():
                 predictions = policy.forward(features.to(device), navigation.to(device))
             if self._py123d_garage_video_writer is not None and self._py123d_garage_video_writer.is_record_tick(

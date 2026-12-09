@@ -123,6 +123,9 @@ class QwenDrivePIPolicy(AbstractPolicy[QwenDrivePIFeatures, QwenDrivePILabels, Q
         # (width, height) of the current and the history frames, read from the run's pixel budgets.
         self._current_size = (0, 0)
         self._history_size = (0, 0)
+        # Rollout recording (record_dir): the driver sets (session_uuid, anchor timestamp_us) before each forward.
+        self.record_context: tuple[str, int] | None = None
+        self._explore_rng = np.random.default_rng()
 
     @property
     @override
@@ -228,6 +231,8 @@ class QwenDrivePIPolicy(AbstractPolicy[QwenDrivePIFeatures, QwenDrivePILabels, Q
         eye_gate = framework.get("eye_gate", {})
         if eye_gate.get("enabled", False) and str(eye_gate.get("scheme", "standard")) == "vlm_keep":
             problems.append("eye gate scheme vlm_keep (its own predict path) is not served")
+        if config.withhold_history and not framework.drive.get("history_flag", False):
+            problems.append("withhold_history needs a run trained with drive.history_flag")
         layout = (vla_data.get("state_mode", "drivemoe"), vla_data.get("action_mode", "waypoints"))
         action_mean_std = norm_stats["action"].get("norm", "q01_q99") == "mean_std"
         if layout == ("drivemoe", "waypoints"):
@@ -413,16 +418,24 @@ class QwenDrivePIPolicy(AbstractPolicy[QwenDrivePIFeatures, QwenDrivePILabels, Q
             state = ego_states[index]
             if self._state_target_point:
                 state = np.concatenate([state, np.repeat(target_xy[index][None], state.shape[0], axis=0)], axis=1)
+            normalized_state = _normalize(state, self._state_q01, self._state_q99)
+            if self._config.withhold_current_speed:
+                normalized_state[-1, _SPEED_COLUMN[self._state_mode]] = 0.0
             examples.append(
                 {
                     "image": [Image.fromarray(frame) for frame in history_frames[index]]
                     + [Image.fromarray(current_frames[index])],
-                    "state": _normalize(state, self._state_q01, self._state_q99),
+                    "state": normalized_state,
                     **self._prompt_inputs(target_xy[index], float(v0[index])),
+                    **({"history_present": 0.0} if self._config.withhold_history else {}),
                 },
             )
         output = self.model.predict_action(examples)
         normalized_actions = cast("npt.NDArray[np.float32]", output["normalized_actions"])
+        if self._config.explore_prob > 0 and self._config.explore_accel_std > 0:
+            normalized_actions = self._explore(normalized_actions)
+        if self._config.record_dir is not None:
+            self._record(examples, normalized_actions)
         anchor_reference_xy: npt.NDArray[np.float32] | None = None
         if self._unicycle_dt_s is None:
             # The action starts at t0 itself; the trajectory grid starts one interval later.
@@ -443,6 +456,38 @@ class QwenDrivePIPolicy(AbstractPolicy[QwenDrivePIFeatures, QwenDrivePILabels, Q
                 if anchor_reference_xy is not None
                 else None
             ),
+        )
+
+    def _explore(self, normalized_actions: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+        """Shifts the normalized acceleration channel of each chunk by one offset with probability explore_prob."""
+        actions = normalized_actions.copy()
+        for index in range(actions.shape[0]):
+            if self._explore_rng.random() < self._config.explore_prob:
+                actions[index, :, 0] += self._explore_rng.normal(0.0, self._config.explore_accel_std)
+        return actions
+
+    def _record(self, examples: list[dict[str, Any]], normalized_actions: npt.NDArray[np.float32]) -> None:
+        """Writes the plan's model inputs and served chunk (see QwenDrivePIConfig.record_dir)."""
+        if self.record_context is None:
+            return
+        session_uuid, timestamp_us = self.record_context
+        directory = Path(cast("str", self._config.record_dir)) / session_uuid
+        directory.mkdir(parents=True, exist_ok=True)
+        example = examples[0]
+        quality = [int(cv2.IMWRITE_JPEG_QUALITY), self._config.record_jpeg_quality]
+        frames = [
+            cv2.imencode(".jpg", cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR), quality)[1].tobytes()
+            for image in example["image"]
+        ]
+        np.savez(
+            directory / f"{timestamp_us}.npz",
+            frames=np.array(frames, dtype=object),
+            state=np.asarray(example["state"], dtype=np.float32),
+            target_xy=np.asarray(example["target_xy"], dtype=np.float32),
+            v0=np.float32(example["v0"]),
+            history_present=np.float32(example.get("history_present", 1.0)),
+            action=np.asarray(normalized_actions[0], dtype=np.float32),
+            timestamp_us=np.int64(timestamp_us),
         )
 
     def _prompt_inputs(self, target_xy: npt.NDArray[np.float32], v0: float) -> dict[str, Any]:
@@ -597,6 +642,8 @@ def _disable_evaluation_extras(model: Any) -> None:
     )
 
     model.diagnostics = False
+    # framework.ttc: the lead-object readout does not change the actions, and the samplers serve actions only
+    model.ttc_enabled = False
     with open_dict(model.config):
         model.config.framework.eye_gate.eval_controls = False
     qwendrive_pi_module.CrossAttentionProbe = _NoAttentionProbe

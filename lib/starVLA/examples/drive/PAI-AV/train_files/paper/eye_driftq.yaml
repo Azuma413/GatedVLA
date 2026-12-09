@@ -1,0 +1,44 @@
+base_config: eye_main.yaml
+run_id: qdpi_paper_eye_driftq
+# Drift Q-Learning fine-tuning of eye_main (framework.driftq, DriftQL arXiv 2606.00350) on rewarded transitions:
+# AlpaSim rollouts of eye_main on curated_train scenes (driver recording + exploration, build_driftq_transitions.py)
+# mixed with PAI-AV log transitions (expert_fraction). The action expert becomes a one-step generator (initialised from
+# the flow head), the chunk is the action, two critics read the VLM final hidden + DiT state + chunk. The VLM is frozen;
+# the actor's value term reaches the mask (actor_grad_to_gate): the gate is retrained by what changes the value.
+framework:
+  action_model:
+    num_inference_timesteps: 1     # a = ε + v(ε, 0): inference samples the trained one-step map
+  driftq:
+    enabled: true
+    num_samples: 16
+    alpha: 10.0                    # sweep over one order of magnitude (paper's advice), e.g. 3 / 10 / 30
+    drift_temp: 0.5
+    drift_on: all
+    q_normalize: false
+    gamma: 0.95                    # per 0.5 s replanning interval
+    tau: 0.005
+    q_warmup_steps: 1000           # drift + critics only first: the flow head's one-step map starts off the data
+    actor_grad_to_gate: true
+    freeze_vlm: true
+datasets:
+  vla_data:
+    per_device_batch_size: 4       # x num_samples actor chunks, + the next observations' VLM pass
+    driftq:
+      transitions: [/path/to/driftq/transitions.jsonl]   # build_driftq_transitions.py output(s)
+      expert_fraction: 0.25        # share of PAI-AV log transitions per batch
+      dt_s: 0.5
+      reward_scale_m: 10.0
+trainer:
+  pretrained_checkpoint: /path/to/qdpi_paper_eye_main/checkpoints/step_0038400
+  num_epochs: null
+  max_train_steps: 20000
+  num_warmup_steps: 500
+  backbone_freeze_epochs: 0
+  freeze_modules: qwen_vl_interface,project_layers
+  eval_interval: 1000
+  save_interval: 2500
+  learning_rate:
+    base: 1.0e-05
+    action_model: 1.0e-05          # actor (DiT): fine-tuned from the flow head
+    eye_gate: 3.0e-05
+    driftq_critic: 3.0e-04         # paper's critic lr

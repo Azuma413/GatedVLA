@@ -51,6 +51,9 @@ ACTION_NAMES = ["x", "y"]
 TRAJ_STATE_NAMES = ["x", "y", "heading_rel", "speed", "acc_lon"]
 UNICYCLE_ACTION_NAMES = ["accel", "curvature"]
 US = 1e-6
+LEAD_COLUMNS = ["timestamp_us", "track_id", "label_class", "center_x", "center_y", "size_x", "size_y"]
+# Lead-object targets of a sample (``lead_labels``): [valid, has_lead, gap_m, closing_mps, inv_ttc]
+LEAD_NAMES = ["valid", "has_lead", "gap_m", "closing_mps", "inv_ttc"]
 
 
 def budget_size(w: int, h: int, max_pixels: int, factor: int) -> tuple:
@@ -100,6 +103,24 @@ class ClipStore:
     def egomotion(self, clip_id: str, chunk: int) -> pd.DataFrame:
         zf = self._zip(f"labels/egomotion/egomotion.chunk_{chunk:04d}.zip")
         return pd.read_parquet(io.BytesIO(zf.read(f"{clip_id}.egomotion.parquet")))
+
+    def obstacles(self, clip_id: str, chunk: int) -> Optional[pd.DataFrame]:
+        """Auto-labelled 3D obstacle tracks (``labels/obstacle.offline``; ~97 % of the clips), or None when the
+        chunk zip or the clip's file is missing. One row per detection, each with its own ``timestamp_us``; the box
+        is in the ego (rig) frame at that timestamp."""
+        rel = f"labels/obstacle.offline/obstacle.offline.chunk_{chunk:04d}.zip"
+        if not (self.root / rel).exists():
+            return None
+        zf = self._zip(rel)
+        name = f"{clip_id}.obstacle.offline.parquet"
+        try:
+            data = zf.read(name)
+        except KeyError:
+            match = [n for n in zf.namelist() if n.endswith(name)]
+            if not match:
+                return None
+            data = zf.read(match[0])
+        return pd.read_parquet(io.BytesIO(data), columns=LEAD_COLUMNS)
 
     def _camera_zip(self, chunk: int) -> zipfile.ZipFile:
         return self._zip(f"camera/{FRONT_CAMERA}/{FRONT_CAMERA}.chunk_{chunk:04d}.zip")
@@ -214,6 +235,105 @@ def classify_maneuver(track: EgoTrack, t0: float, horizon_s: float = 3.0, turn_d
     if dyaw < -turn_deg:
         return "right"
     return "straight"
+
+
+def _driven_path(track: EgoTrack, t0: float, horizon_s: float, length_m: float, step_m: float = 0.5):
+    """The ego's recorded path from t0 (ego frame at t0) resampled every ``step_m`` metres, continued straight
+    along the final heading up to ``length_m`` (a stopped ego still gets a path ahead). -> (points (N, 2),
+    unit tangents (N, 2), arc length (N,))."""
+    tq = t0 + np.arange(0.0, horizon_s + 1e-9, 0.1) / US
+    tq = tq[tq <= track.t_max]
+    xy = track.positions_ego(tq, t0) if len(tq) else np.zeros((1, 2))
+    seg = np.linalg.norm(np.diff(xy, axis=0), axis=1)
+    keep = np.concatenate([[True], seg > 1e-3])  # drop standstill duplicates
+    xy = xy[keep]
+    s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))])
+    _, yaw0 = track.pose(t0)
+    end_yaw = float(np.interp(tq[-1] if len(tq) else t0, track.t, track.yaw)) - yaw0
+    if s[-1] < length_m:  # straight continuation along the final heading
+        extra = np.arange(step_m, length_m - s[-1] + step_m, step_m)
+        xy = np.concatenate([xy, xy[-1] + extra[:, None] * np.array([np.cos(end_yaw), np.sin(end_yaw)])])
+        s = np.concatenate([s, s[-1] + extra])
+    grid = np.arange(0.0, s[-1] + 1e-9, step_m)
+    pts = np.stack([np.interp(grid, s, xy[:, 0]), np.interp(grid, s, xy[:, 1])], axis=1)
+    d = np.gradient(pts, axis=0)
+    tan = d / np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-9)
+    return pts, tan, grid
+
+
+def lead_object(
+    obstacles: Optional[pd.DataFrame],
+    track: EgoTrack,
+    t0: float,
+    max_range_m: float = 80.0,
+    ego_front_m: float = 3.9,
+    ego_half_width_m: float = 1.0,
+    lateral_margin_m: float = 0.3,
+    window_s: float = 0.5,
+    path_horizon_s: float = 6.0,
+) -> np.ndarray:
+    """Nearest object ahead on the ego's driven path at t0 -> ``LEAD_NAMES`` [valid, has_lead, gap_m, closing_mps,
+    inv_ttc] (float32).
+
+    The path is the recorded ego path over the next ``path_horizon_s`` (continued straight to ``max_range_m``), so a
+    curve's lead object counts and a parked car beside a turn does not. An object leads when its latest box centre
+    within ``window_s`` before t0 projects onto the path ahead with |lateral offset| < ego half width + its half
+    width + margin. gap = arc length to the box centre - half its length - the rig-to-front distance (rig origin at
+    the rear axle; 3.9 m for the Hyperion sedans, a constant offset for the learner). closing = ego speed - the
+    object's velocity along the path tangent (least-squares over the window, in the ego frame at t0, so the ego's
+    own motion is removed), > 0 when approaching. inv_ttc = max(closing, 0) / max(gap, 1 m), clipped to [0, 2] (1/TTC,
+    bounded unlike TTC). valid = 0 when the clip has no obstacle labels or t0 is outside their time span; no object
+    ahead within range gives has_lead = 0, gap = max_range_m, closing = inv_ttc = 0."""
+    out = np.array([0.0, 0.0, max_range_m, 0.0, 0.0], dtype=np.float32)
+    if obstacles is None or len(obstacles) == 0:
+        return out
+    t_det = obstacles["timestamp_us"].to_numpy(dtype=np.float64)
+    if t0 < t_det.min() or t0 > t_det.max():
+        return out
+    out[0] = 1.0
+    near = (t_det >= t0 - (window_s + 0.05) / US) & (t_det <= t0 + 0.05 / US)
+    if not near.any():
+        return out
+    obs = obstacles[near]
+    td = t_det[near]
+    # box centre: rig frame at its own timestamp -> world -> ego frame at t0
+    pos = track._interp(track.xy, td)
+    yaw = np.interp(td, track.t, track.yaw)
+    cx, cy = obs["center_x"].to_numpy(np.float64), obs["center_y"].to_numpy(np.float64)
+    world = pos + np.stack([np.cos(yaw) * cx - np.sin(yaw) * cy, np.sin(yaw) * cx + np.cos(yaw) * cy], axis=1)
+    xy = track.to_ego(world, t0)
+    pts, tan, arc = _driven_path(track, t0, path_horizon_s, max_range_m + ego_front_m + 10.0)
+    v0 = float(np.interp(t0, track.t, track.speed))
+    best = None
+    ids = obs["track_id"].to_numpy()
+    for tid in np.unique(ids):
+        k = np.nonzero(ids == tid)[0]
+        last = k[np.argmax(td[k])]
+        p = xy[last]
+        if p[0] <= 0.0:
+            continue
+        j = int(np.argmin(np.linalg.norm(pts - p, axis=1)))
+        if j == 0 or j == len(pts) - 1:  # behind the path start or beyond its end
+            continue
+        d = p - pts[j]
+        lat = abs(float(tan[j, 0] * d[1] - tan[j, 1] * d[0]))
+        half_w = 0.5 * float(obs["size_y"].iloc[last])
+        if lat > ego_half_width_m + half_w + lateral_margin_m:
+            continue
+        gap = float(arc[j]) - 0.5 * float(obs["size_x"].iloc[last]) - ego_front_m
+        if gap < -2.0 or gap > max_range_m:  # beside the ego (label overlap) or out of range
+            continue
+        if best is not None and gap >= best[0]:
+            continue
+        v_obj = np.zeros(2)
+        if len(k) >= 2 and np.ptp(td[k]) * US >= 0.2:
+            tt = (td[k] - td[k].mean()) * US
+            v_obj = (tt[:, None] * (xy[k] - xy[k].mean(0))).sum(0) / (tt**2).sum()
+        best = (max(gap, 0.0), v0 - float(v_obj @ tan[j]))
+    if best is not None:
+        gap, closing = best
+        out[1:] = [1.0, gap, closing, float(np.clip(max(closing, 0.0) / max(gap, 1.0), 0.0, 2.0))]
+    return out
 
 
 _CODECS: Dict[tuple, object] = {}
@@ -464,7 +584,10 @@ class PAIAVDriveDataset(Dataset):
         prompt: str = "predict trajectory",
         target_point_in_prompt: bool = False,
         speed_in_prompt: bool = False,
+        lead_labels: bool = False,
     ):
+        # lead_labels: item["meta"]["lead"] = lead_object(...) (LEAD_NAMES) from labels/obstacle.offline (TTC targets)
+        self.lead_labels = lead_labels
         self.prompt = prompt
         self.target_point_in_prompt = target_point_in_prompt
         self.speed_in_prompt = speed_in_prompt
@@ -508,6 +631,8 @@ class PAIAVDriveDataset(Dataset):
             "v0": self.sampler.speed(track, t0),
             **self.sampler.context(track, t0),
         }
+        if self.lead_labels:
+            meta["lead"] = lead_object(self.store.obstacles(clip_id, chunk), track, t0)
         item = {
             "image": images,
             "state": self.normalizer.normalize("state", state),

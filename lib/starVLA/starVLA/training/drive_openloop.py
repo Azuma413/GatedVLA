@@ -156,6 +156,31 @@ def longitudinal_metrics(pred: np.ndarray, gt: np.ndarray, dt: float = 0.1) -> d
     return out
 
 
+def lead_metrics(pred: np.ndarray, gt: np.ndarray) -> dict:
+    """TTC readout (framework.ttc) on the eval samples with obstacle labels: pred (N, 4) [p_lead, gap_m, closing_mps,
+    inv_ttc], gt (N, 5) pai_av_drive.LEAD_NAMES. Lead detection accuracy, 1/TTC error / correlation (all labelled samples,
+    and those closing at 1/TTC > 0.2, i.e. TTC < 5 s), gap / closing-speed error on samples with a lead."""
+    valid = gt[:, 0] > 0
+    out = {"ttc/labelled_frac": float(valid.mean())}
+    if valid.sum() < 2:
+        return out
+    p, g = pred[valid], gt[valid]
+    lead = g[:, 1] > 0
+    out["ttc/has_lead_frac"] = float(lead.mean())
+    out["ttc/has_lead_acc"] = float(((p[:, 0] > 0.5) == lead).mean())
+    out["ttc/inv_ttc_mae"] = float(np.abs(p[:, 3] - g[:, 4]).mean())
+    if np.std(g[:, 4]) > 0 and np.std(p[:, 3]) > 0:
+        out["ttc/inv_ttc_corr"] = float(np.corrcoef(p[:, 3], g[:, 4])[0, 1])
+    near = g[:, 4] > 0.2
+    if near.any():
+        out["ttc/inv_ttc_mae_closing"] = float(np.abs(p[near, 3] - g[near, 4]).mean())
+        out["ttc/closing_frac"] = float(near.mean())
+    if lead.sum() >= 2:
+        out["ttc/gap_mae_m"] = float(np.abs(p[lead, 1] - g[lead, 2]).mean())
+        out["ttc/closing_mae_mps"] = float(np.abs(p[lead, 2] - g[lead, 3]).mean())
+    return out
+
+
 def gate_diagnostics(records: List[dict]) -> dict:
     """Collapse / attention metrics of the visual gate over the eval set (current frame).
 

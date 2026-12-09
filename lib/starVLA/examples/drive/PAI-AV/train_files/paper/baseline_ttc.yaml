@@ -1,0 +1,16 @@
+base_config: baseline_main.yaml
+run_id: qdpi_paper_baseline_ttc
+# baseline_main + the same TTC readout as eye_ttc (single ungated path: VLM + DiT + head). Separates the effect of the
+# TTC signal itself from its interaction with the mask (eye_ttc vs baseline_ttc vs eye_main vs baseline_main).
+framework:
+  ttc:
+    enabled: true
+    loss_weight: 0.1
+    hidden_dim: 256
+    max_range_m: 80.0
+datasets:
+  vla_data:
+    lead_labels: true
+trainer:
+  learning_rate:
+    ttc_head: 1.0e-04

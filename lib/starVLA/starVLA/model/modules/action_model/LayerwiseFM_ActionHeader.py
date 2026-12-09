@@ -296,6 +296,7 @@ class LayerwiseFlowmatchingActionHead(nn.Module):
         query_bias: torch.Tensor = None,
         loss_type: str = "mse",
         return_velocity: bool = False,
+        return_hidden: bool = False,
     ):
         """
         return_velocity: also return the predicted velocity (B, action_horizon, D_action) -> (loss, pred)
@@ -307,6 +308,8 @@ class LayerwiseFlowmatchingActionHead(nn.Module):
         query_bias: optional (B, action_horizon, D) added to the attention queries of the action tokens in
             every DiT block
         loss_type: "mse" (default) or "l1" on the velocity
+        return_hidden: also return the DiT output at the future-token positions (B, num_future_tokens, D), after
+            the velocity when return_velocity (readouts such as the TTC head)
         """
         device = actions.device
         num_layers = len(vl_embs_list)
@@ -361,7 +364,15 @@ class LayerwiseFlowmatchingActionHead(nn.Module):
             loss = (pred_actions - velocity).abs().mean()
         else:
             loss = ((pred_actions - velocity) ** 2).mean()
-        return (loss, pred_actions) if return_velocity else loss
+        outputs = (loss,) + ((pred_actions,) if return_velocity else ())
+        if return_hidden:
+            outputs = outputs + (self._future_hidden(model_output, state_features),)
+        return outputs if len(outputs) > 1 else loss
+
+    def _future_hidden(self, model_output, state_features):
+        """DiT output at the future-token positions (after the state tokens)."""
+        start = state_features.shape[1] if state_features is not None else 0
+        return model_output[:, start : start + self.future_tokens.weight.shape[0]]
 
     @staticmethod
     def _pad_query_bias(query_bias, sa_embs):
@@ -379,7 +390,9 @@ class LayerwiseFlowmatchingActionHead(nn.Module):
         encoder_attention_mask=None,
         query_bias: torch.Tensor = None,
         noise: torch.Tensor = None,
+        return_hidden: bool = False,
     ) -> torch.Tensor:
+        """Euler-integrated actions; with return_hidden also the future-token output of the last step."""
         # Set initial actions as the sampled noise (or the given noise, for paired comparisons).
         batch_size = vl_embs_list[0].shape[0]
         device = vl_embs_list[0].device
@@ -436,6 +449,8 @@ class LayerwiseFlowmatchingActionHead(nn.Module):
 
             # Euler integration
             actions = actions + dt * pred_velocity
+        if return_hidden:
+            return actions, self._future_hidden(model_output, state_features)
         return actions
 
     def predict_action_realtime(

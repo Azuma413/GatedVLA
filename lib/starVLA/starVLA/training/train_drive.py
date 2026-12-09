@@ -97,7 +97,8 @@ def main():
     from starVLA.dataloader.pai_av_drive import DriveSampler, Normalizer, PAIAVDriveDataset, collate_examples
     from starVLA.model.framework.base_framework import build_framework
     from starVLA.training.drive_openloop import (
-        MANEUVERS, anchor_metrics, displacement_metrics, fig_to_image, gate_diagnostics, longitudinal_metrics, plot_bev, turn_metrics,
+        MANEUVERS, anchor_metrics, displacement_metrics, fig_to_image, gate_diagnostics, lead_metrics, longitudinal_metrics,
+        plot_bev, turn_metrics,
     )
 
     is_main = rank == 0
@@ -146,11 +147,21 @@ def main():
         prompt=str(fw.get("drive", {}).get("prompt", "predict trajectory")),
         target_point_in_prompt=bool(dcfg.get("target_point_in_prompt", False)),
         speed_in_prompt=bool(dcfg.get("speed_in_prompt", False)),
+        # lead-object / TTC targets from labels/obstacle.offline (framework.ttc)
+        lead_labels=bool(dcfg.get("lead_labels", False)) or bool(fw.get("ttc", {}).get("enabled", False)),
     )
     train_ds = PAIAVDriveDataset(
         dcfg.data_root, normalizer, split="train", sampler=sampler_cfg, max_clips=dcfg.get("max_clips", None),
         **image_kwargs,
     )
+    if fw.get("driftq", {}).get("enabled", False):
+        # Drift Q-Learning: rewarded transitions (AlpaSim recordings and / or PAI-AV logs), see driftq_transitions.py
+        from starVLA.dataloader.driftq_transitions import driftq_dataset
+
+        dq_data = OmegaConf.to_container(dcfg.get("driftq", {}), resolve=True)
+        train_ds = driftq_dataset(dq_data, train_ds if float(dq_data.get("expert_fraction", 0.25)) > 0 else None)
+        log(f"driftq transitions: sim {len(train_ds.sim) if train_ds.sim is not None else 0}, "
+            f"expert fraction {train_ds.expert_fraction}")
     with open(dcfg.eval_index_path) as f:
         eval_samples = json.load(f)[: int(dcfg.get("num_eval_samples", 240))]
     eval_ds = PAIAVDriveDataset(dcfg.data_root, normalizer, samples=eval_samples, sampler=sampler_cfg, **image_kwargs)
@@ -354,6 +365,8 @@ def main():
                     "gt_xy": meta["action_xy"],
                     "maneuver": meta["maneuver"],
                 }
+                if "lead_pred" in pred_out and "lead" in meta:
+                    rec["lead_pred"], rec["lead_gt"] = pred_out["lead_pred"][j], np.asarray(meta["lead"], np.float32)
                 if kmaps is not None:
                     rec["keep_mean"] = [float(k.mean()) for k in kmaps]
                     rec["keep_cur"] = kmaps[-1].astype(np.float32)  # current frame, for the collapse metrics
@@ -463,6 +476,9 @@ def main():
                 pr = np.stack([r["probe"][name] for r in records])
                 for k, (tname, tv) in enumerate(truth.items()):
                     metrics[f"probe_{name}/corr_{tname}"] = float(np.corrcoef(pr[:, k], tv)[0, 1])
+        if "lead_pred" in records[0]:
+            metrics.update(lead_metrics(np.stack([r["lead_pred"] for r in records]),
+                                        np.stack([r["lead_gt"] for r in records])))
         if "diag" in records[0]:
             for name in records[0]["diag"]:
                 metrics[f"diag/{name}"] = float(np.mean([r["diag"][name] for r in records]))
@@ -673,6 +689,8 @@ def main():
         optimizer.step()
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
+        if getattr(model, "driftq_enabled", False):  # framework.driftq: Polyak update of the target critics
+            model.driftq_update_target()
         step += 1
         window["loss"] += loss_sum / accum
         window["n"] += 1

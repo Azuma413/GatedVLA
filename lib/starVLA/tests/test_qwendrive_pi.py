@@ -672,3 +672,276 @@ def test_anchor_control_space(tiny_qwen_drive_dir, tiny_control_anchors):
     d_slow = model._anchor_distances(model.anchors[:1], torch.tensor([2.0]))
     d_fast = model._anchor_distances(model.anchors[:1], torch.tensor([20.0]))
     assert d_fast[0, 2] > d_slow[0, 2]
+
+
+# ──────────────────────────────────────────────────────────────────────
+#  Lead-object / TTC readout (framework.ttc)
+# ──────────────────────────────────────────────────────────────────────
+def _three_path_cfg(base_vlm: str, ttc: dict = None, **extra):
+    cfg = _make_cfg(
+        base_vlm,
+        eye_gate={"enabled": True, "mode": "learned", "scheme": "three_path", "parameterization": "budgeted",
+                  "budget": 0.2, "budget_loss_weight": 0.0, "init_keep": 0.99, "query": "target_state"},
+        drive={"target_flag": True, "target_dropout": 0.5, "history_flag": True, "history_dropout": 0.5},
+    )
+    cfg = OmegaConf.merge(cfg, {
+        "framework": {"action_model": {"state_dim": 9, "state_horizon": 5}, "ttc": ttc or {"enabled": False}},
+        "datasets": {"vla_data": {"state_mode": "traj", "state_target_point": True}},
+    }, extra)
+    return cfg
+
+
+def _traj_sample(rng, lead=None):
+    frames = [Image.fromarray(rng.integers(0, 255, (90, 160, 3), dtype=np.uint8)) for _ in range(2)]
+    meta = {"target_xy": rng.uniform(-20, 20, 2).astype(np.float32)}
+    if lead is not None:
+        meta["lead"] = np.asarray(lead, dtype=np.float32)
+    return {
+        "image": frames,
+        "state": rng.uniform(-1, 1, (5, 7)).astype(np.float32),
+        "action": rng.uniform(-1, 1, (10, 2)).astype(np.float32),
+        "meta": meta,
+    }
+
+
+def _synthetic_track(speed=10.0, duration_s=12.0):
+    import pandas as pd
+    from scipy.spatial.transform import Rotation
+
+    from starVLA.dataloader.pai_av_drive import EgoTrack
+
+    t = np.arange(0, duration_s, 0.01)
+    df = pd.DataFrame({
+        "timestamp": (t * 1e6).astype(np.int64), "x": speed * t, "y": np.zeros_like(t), "z": np.zeros_like(t),
+        "vx": np.full_like(t, speed), "vy": np.zeros_like(t), "vz": np.zeros_like(t),
+        "ax": np.zeros_like(t), "ay": np.zeros_like(t), "az": np.zeros_like(t),
+    })
+    q = Rotation.from_euler("z", np.zeros((len(t), 1))).as_quat()
+    df["qx"], df["qy"], df["qz"], df["qw"] = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    return EgoTrack(df)
+
+
+def test_lead_object_on_straight_road():
+    import pandas as pd
+
+    from starVLA.dataloader.pai_av_drive import lead_object
+
+    track = _synthetic_track(speed=10.0)
+    rows = []
+    for ts in np.arange(0, 12, 0.1):  # obstacle boxes in the rig frame at their own timestamp
+        ego_x = 10.0 * ts
+        lead_x = 30.0 + 4.0 * ts  # 30 m ahead at t = 0, driving at 4 m/s -> closing 6 m/s
+        rows.append([ts * 1e6, "lead", "automobile", lead_x - ego_x, 0.2, 4.6, 1.9])
+        rows.append([ts * 1e6, "side", "automobile", 12.0, 3.6, 4.6, 1.9])  # next lane, parked relative to nothing
+    obs = pd.DataFrame(rows, columns=["timestamp_us", "track_id", "label_class", "center_x", "center_y", "size_x",
+                                      "size_y"])
+    t0 = 2.0e6
+    valid, has, gap, closing, inv = lead_object(obs, track, t0)
+    expected_gap = (30.0 - 6.0 * 2.0) - 2.3 - 3.9
+    assert valid == 1 and has == 1
+    assert abs(gap - expected_gap) < 0.6
+    assert abs(closing - 6.0) < 0.3
+    assert abs(inv - 6.0 / expected_gap) < 0.05
+    # nothing in the corridor -> has_lead 0; outside the labelled span -> valid 0
+    side_only = obs[obs.track_id == "side"]
+    assert lead_object(side_only, track, t0)[:2].tolist() == [1.0, 0.0]
+    assert lead_object(obs, track, 30.0e6)[0] == 0.0
+    assert lead_object(None, track, t0)[0] == 0.0
+
+
+def test_ttc_three_path(tiny_qwen_drive_dir):
+    from starVLA.model.framework.base_framework import build_framework
+
+    path, _ = tiny_qwen_drive_dir
+    torch.manual_seed(0)
+    model = build_framework(_three_path_cfg(str(path), ttc={"enabled": True, "loss_weight": 1.0})).float()
+    rng = np.random.default_rng(0)
+    batch = [_traj_sample(rng, [1, 1, 20.0, 5.0, 0.25]), _traj_sample(rng, [1, 0, 80.0, 0.0, 0.0]),
+             _traj_sample(rng)]  # the last one without labels
+    out = model(batch)
+    for key in ("ttc_A_inv_ttc", "ttc_B_inv_ttc", "ttc_C_inv_ttc"):
+        assert torch.isfinite(out[key]), key
+    # path C's TTC term is in gate_loss: it reaches the gate and the head, and (through the frozen expert) the DiT
+    out["gate_loss"].backward(retain_graph=True)
+    gate_grads = [p.grad for p in model.eye_gate.parameters() if p.grad is not None]
+    assert gate_grads and any(g.abs().sum() > 0 for g in gate_grads)
+    model.zero_grad(set_to_none=True)
+    out["action_loss"].backward()
+    assert all(p.grad is not None for p in model.ttc_head.parameters())
+    model.eval()
+    pred = model.predict_action([_traj_sample(rng)])
+    assert pred["lead_pred"].shape == (1, 4) and np.all(np.isfinite(pred["lead_pred"]))
+    assert pred["normalized_actions"].shape == (1, 10, 2)
+
+
+def test_ttc_ungated(tiny_qwen_drive_dir):
+    from starVLA.model.framework.base_framework import build_framework
+
+    path, _ = tiny_qwen_drive_dir
+    cfg = _three_path_cfg(str(path), ttc={"enabled": True})
+    cfg.framework.eye_gate.enabled = False
+    cfg.framework.eye_gate.scheme = "standard"
+    model = build_framework(cfg).float()
+    rng = np.random.default_rng(1)
+    out = model([_traj_sample(rng, [1, 1, 10.0, 2.0, 0.2]), _traj_sample(rng, [1, 0, 80.0, 0.0, 0.0])])
+    assert torch.isfinite(out["ttc_inv_ttc"])
+    out["action_loss"].backward()
+    assert all(p.grad is not None for p in model.ttc_head.parameters())
+    model.eval()
+    assert model.predict_action([_traj_sample(rng)])["lead_pred"].shape == (1, 4)
+
+
+# ──────────────────────────────────────────────────────────────────────
+#  Drift Q-Learning (framework.driftq)
+# ──────────────────────────────────────────────────────────────────────
+def test_drift_loss_attraction_and_repulsion():
+    from starVLA.model.framework.VLM4A.QwenDrivePI import drift_loss
+
+    # one sample: pure attraction, the loss is the squared distance to the data action
+    a = torch.tensor([[[1.0, 2.0]]], requires_grad=True)
+    target = torch.tensor([[0.0, 0.0]])
+    loss = drift_loss(a, target, temp=0.5)
+    assert torch.allclose(loss, torch.tensor([5.0]))
+    loss.sum().backward()
+    assert torch.allclose(a.grad, 2 * a.detach())  # gradient of ‖a − sg(a⁺)‖² with a⁺ = data action
+    # two identical samples at the data action: attraction 0, repulsion 0 (a_k − a_i = 0) -> loss 0
+    b = torch.zeros(1, 2, 2)
+    assert float(drift_loss(b, torch.zeros(1, 2), temp=0.5)) == 0.0
+    # two samples at the data action but apart: repulsion pushes them further apart (target outside the pair)
+    c = torch.tensor([[[-0.1, 0.0], [0.1, 0.0]]], requires_grad=True)
+    drift_loss(c, torch.zeros(1, 2), temp=0.5).sum().backward()
+    assert c.grad[0, 0, 0] > 0 and c.grad[0, 1, 0] < 0  # gradient descent moves sample 0 left and sample 1 right
+
+
+def _driftq_cfg(base_vlm: str, gate: bool = True, **dq):
+    cfg = _three_path_cfg(base_vlm)
+    if not gate:
+        cfg.framework.eye_gate.enabled = False
+        cfg.framework.eye_gate.scheme = "standard"
+    return OmegaConf.merge(cfg, {"framework": {
+        "action_model": {"num_inference_timesteps": 1},
+        "driftq": {"enabled": True, "num_samples": 3, "critic_hidden": 32, "critic_layers": 2, "q_warmup_steps": 0,
+                   **dq},
+    }})
+
+
+def _transition(rng, done=0.0, with_next=True):
+    ex = _traj_sample(rng)
+    ex.update(target_xy=ex["meta"]["target_xy"], v0=5.0, history_present=1.0, reward=0.3, done=done,
+              next=None)
+    if with_next:
+        nxt = _traj_sample(rng)
+        nxt.update(target_xy=nxt["meta"]["target_xy"], v0=5.0, history_present=1.0)
+        ex["next"] = nxt
+    return ex
+
+
+def _grads(module):
+    return [p.grad for p in module.parameters() if p.requires_grad]
+
+
+def test_driftq_gradient_routing(tiny_qwen_drive_dir):
+    from starVLA.model.framework.base_framework import build_framework
+
+    path, _ = tiny_qwen_drive_dir
+    torch.manual_seed(0)
+    rng = np.random.default_rng(0)
+    batch = [_transition(rng), _transition(rng, done=1.0, with_next=False), _transition(rng)]
+    # L_Q alone (alpha 0, no critic loss): gradient to the actor (DiT) and the mask, none to the critics
+    model = build_framework(_driftq_cfg(str(path), alpha=0.0, critic_loss_weight=0.0)).float()
+    out = model(batch)
+    out["action_loss"].backward()
+    assert all(g is None or float(g.abs().sum()) == 0 for g in _grads(model.driftq_critic))
+    assert any(g is not None and float(g.abs().sum()) > 0 for g in _grads(model.action_model))
+    assert any(g is not None and float(g.abs().sum()) > 0 for g in _grads(model.eye_gate))
+    assert all(p.grad is None for p in model.qwen_vl_interface.parameters())  # freeze_vlm
+    # with the critic loss: the critics get gradients, the target critics none
+    model.zero_grad(set_to_none=True)
+    model.config.framework.driftq.critic_loss_weight = 1.0
+    out = model(batch)
+    out["action_loss"].backward()
+    assert any(g is not None and float(g.abs().sum()) > 0 for g in _grads(model.driftq_critic))
+    assert all(p.grad is None for p in model.driftq_target.parameters())
+    for key in ("loss_critic", "loss_drift", "loss_q", "q_pi", "keep_view1"):
+        assert torch.isfinite(out[key]), key
+    # Polyak update moves the target critics toward the online ones
+    before = [p.clone() for p in model.driftq_target.parameters()]
+    with torch.no_grad():
+        for p in model.driftq_critic.parameters():
+            p.add_(1.0)
+    model.driftq_update_target()
+    moved = [float((p - q).abs().max()) for p, q in zip(model.driftq_target.parameters(), before)]
+    assert min(moved) > 0.004 and max(moved) < 0.006
+    # inference: one-step sample
+    model.eval()
+    pred = model.predict_action([_traj_sample(rng)])["normalized_actions"]
+    assert pred.shape == (1, 10, 2) and np.all(np.isfinite(pred))
+
+
+def test_driftq_ungated_and_drift_only(tiny_qwen_drive_dir):
+    from starVLA.model.framework.base_framework import build_framework
+
+    path, _ = tiny_qwen_drive_dir
+    torch.manual_seed(1)
+    rng = np.random.default_rng(1)
+    model = build_framework(_driftq_cfg(str(path), gate=False, drift_on="expert")).float()
+    batch = [_transition(rng), _transition(rng)]
+    batch[0]["meta"]["source"] = "expert"
+    out = model(batch)
+    assert torch.isfinite(out["action_loss"])
+    out["action_loss"].backward()
+    assert "keep_view0" not in out
+
+
+def test_driftq_transitions_from_records(tmp_path):
+    import pandas as pd
+
+    from starVLA.dataloader.driftq_transitions import SimTransitionDataset, build_transitions, write_jsonl
+
+    rng = np.random.default_rng(0)
+    session = "841ee812-f312-11f1-9dde-2178d48c8263"
+    rec_dir = tmp_path / "records" / session
+    rec_dir.mkdir(parents=True)
+    import cv2
+
+    jpg = cv2.imencode(".jpg", rng.integers(0, 255, (32, 48, 3), dtype=np.uint8))[1].tobytes()
+    t_start = 1_000_000_000
+    for k in range(6):  # plans every 0.5 s
+        np.savez(rec_dir / f"{t_start + k * 500_000}.npz", frames=np.array([jpg, jpg], dtype=object),
+                 state=np.zeros((5, 7), np.float32), target_xy=np.zeros(2, np.float32), v0=np.float32(5.0),
+                 history_present=np.float32(1.0), action=np.zeros((10, 2), np.float32),
+                 timestamp_us=np.int64(t_start + k * 500_000))
+    # metrics: 10 Hz, progress linear over a 100 m route, front collision at 1.7 s
+    ts = t_start + np.arange(0, 31) * 100_000
+    rows = []
+    for i, t in enumerate(ts):
+        rows += [("progress", t, i / 100.0), ("gt_dist_traveled_m", t, 100.0),
+                 ("collision_front", t, float(i >= 17)), ("offroad", t, 0.0)]
+    mdir = tmp_path / "run" / "rollouts" / "clipgt-x" / session
+    mdir.mkdir(parents=True)
+    pd.DataFrame(rows, columns=["name", "timestamps_us", "values"]).to_parquet(mdir / "metrics.parquet")
+    out, stats = build_transitions(str(tmp_path / "records"), [str(tmp_path / "run")])
+    # plans at 0, 0.5, 1.0 continue; the plan at 1.5 s ends in the collision at 1.7 s; later plans dropped
+    assert [r["done"] for r in out] == [0.0, 0.0, 0.0, 1.0]
+    assert abs(out[0]["reward"] - 0.5) < 1e-6  # 5 % of 100 m = 5 m per 0.5 s, / 10 m
+    assert out[-1]["reward"] < -4.0 and out[-1]["next"] is None
+    write_jsonl(out, str(tmp_path / "t.jsonl"))
+    item = SimTransitionDataset(str(tmp_path / "t.jsonl"))[0]
+    assert item["next"] is not None and len(item["image"]) == 2 and item["reward"] > 0
+
+
+def test_predict_with_driver_sampler_signature(tiny_qwen_drive_dir):
+    """The closed-loop driver replaces predict_action by samplers with the original signature (no return_hidden)."""
+    from starVLA.model.framework.base_framework import build_framework
+
+    path, _ = tiny_qwen_drive_dir
+    model = build_framework(_three_path_cfg(str(path))).float().eval()
+    inner = model.action_model.predict_action
+
+    def sampler(vl_embs_list, state=None, encoder_attention_mask=None, query_bias=None, noise=None):
+        return inner(vl_embs_list, state, encoder_attention_mask=encoder_attention_mask, query_bias=query_bias, noise=noise)
+
+    model.action_model.predict_action = sampler
+    model.config.framework.eye_gate.eval_controls = False
+    out = model.predict_action([_traj_sample(np.random.default_rng(0))])
+    assert out["normalized_actions"].shape == (1, 10, 2)

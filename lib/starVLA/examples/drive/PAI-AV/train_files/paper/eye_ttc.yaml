@@ -1,0 +1,20 @@
+base_config: eye_main.yaml
+run_id: qdpi_paper_eye_ttc
+# eye_main + lead-object / TTC readout (framework.ttc): a head on the DiT's future tokens predicts has_lead, gap,
+# closing speed and 1/TTC of the nearest object on the driven path (labels/obstacle.offline, pai_av_drive.lead_object).
+#   A  ungated (VLM + DiT + head)    B  inference path (DiT, mask fixed)    C  gated without target -> gate only
+# Question: does the TTC signal move the mask onto the lead object (path C), and does the expert then brake for it?
+# Needs labels/obstacle.offline/*.zip next to labels/egomotion (chunks without them: valid 0, no TTC loss).
+framework:
+  ttc:
+    enabled: true
+    loss_weight: 0.1
+    hidden_dim: 256
+    max_range_m: 80.0
+    paths: [A, B, C]
+datasets:
+  vla_data:
+    lead_labels: true
+trainer:
+  learning_rate:
+    ttc_head: 1.0e-04            # head trained from scratch
